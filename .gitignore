@@ -14,3 +14,5 @@ usage.json
 benchmarks.json
 auth.json
 .codex/
+codex-benchmarks.json
+usage.lock

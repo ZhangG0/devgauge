@@ -3,14 +3,28 @@ import Foundation
 public struct Hardware: Codable, Sendable {
     public struct Memory: Codable, Sendable { public let ram_total: Double?, ram_usage: Double?, pressure_level: Int? }
     public struct Temperature: Codable, Sendable { public let cpu_temp_avg: Double? }
-    public let cpu_active_ratio: Double?, gpu_active_ratio: Double?, memory: Memory?, temp: Temperature?, net_in: Double?, net_out: Double?
+    public let cpu_active_ratio: Double?, gpu_active_ratio: Double?, memory: Memory?, temp: Temperature?
 }
 public struct NetworkResult: Codable, Sendable {
+    public enum Source: String, Codable, Sendable { case apple, cloudflare }
     public let date: Date, downloadMbps: Double?, uploadMbps: Double?, idleMs: Double?
+    public let source: Source?
+
+    init(date: Date, downloadMbps: Double?, uploadMbps: Double?, idleMs: Double?, source: Source) {
+        self.date = date
+        self.downloadMbps = downloadMbps
+        self.uploadMbps = uploadMbps
+        self.idleMs = idleMs
+        self.source = source
+    }
     public init(data: Data, date: Date = Date()) throws {
         let v = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
         func number(_ key: String) -> Double? { guard let n = v[key] as? NSNumber, n.doubleValue.isFinite, n.doubleValue >= 0 else { return nil }; return n.doubleValue }
-        self.date = date; downloadMbps = number("dl_throughput").map { $0 / 1e6 }; uploadMbps = number("ul_throughput").map { $0 / 1e6 }; idleMs = number("base_rtt")
+        self.date = date
+        source = .apple
+        downloadMbps = number("dl_throughput").flatMap { $0 > 0 ? $0 / 1e6 : nil }
+        uploadMbps = number("ul_throughput").flatMap { $0 > 0 ? $0 / 1e6 : nil }
+        idleMs = number("base_rtt")
         guard downloadMbps != nil || uploadMbps != nil || idleMs != nil else { throw CocoaError(.fileReadCorruptFile) }
     }
     public static func retained(_ values: [Self], now: Date = Date()) -> [Self] { values.filter { $0.date >= now.addingTimeInterval(-7*86400) && $0.date <= now }.sorted { $0.date < $1.date } }

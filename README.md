@@ -1,39 +1,47 @@
 # Mac Monitor
 
-A local-first, minimal macOS menu bar monitor. One icon, one panel. **Development preview**, not a released or notarized application.
+A native macOS menu bar monitor for Apple silicon. The popover displays system metrics, network throughput and Codex usage. Hardware sampling stops when the popover closes.
 
-## Scope
+## Build and install
 
-- Apple Silicon/macOS 14+: on-demand CPU/GPU activity, RAM, disk space, CPU temperature and network traffic via macmon and native APIs. Missing sensors display `—`.
-- Manual networkQuality test: bandwidth and measured idle latency (not live RTT); retain numerical results for seven days.
-- Local Codex rollout import: long-term daily UTC token totals, cached input and reasoning output subsets. No hardware history, server, telemetry or database.
-- Task success rate only when explicit terminal status is available. Unknown and interrupted turns are excluded; old logs often lack explicit success. No claim of account-wide coverage.
-- **Pending**: active Codex subscription benchmark, accurate streamed visible-token TPS/TTFT, native macOS integration tests and resource measurements. The benchmark button is disabled rather than issuing unverified requests. See ROADMAP.md.
-
-## Build on a Mac
-
-Install Xcode command line tools and `macmon` via Homebrew (`brew install macmon`). Review the source before running. No sudo, network daemon or automatic dependency download from the application.
+Requires macOS 14 or later, the full Xcode toolchain for XCTest, and [macmon](https://github.com/vladkens/macmon) for hardware metrics. Mac Monitor uses the read-only `macmon pipe` command and never starts its server.
 
 ```sh
-swift test
+brew install macmon
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 ./scripts/build-app.sh
 open .build/MacMonitor.app
 ```
 
-The development build is ad-hoc signed locally. The app has no Dock icon. The Linux Swift test suite exercises only MonitorCore, not SwiftUI or macOS commands. No claim of successful macOS build until tested there.
+The script builds an ad-hoc signed app. Drag it into Applications if you want to keep it there. No administrator access is required for an install in your own Applications folder.
 
-## Data
+## Codex subscription benchmark
 
-Private local directory `~/Library/Application Support/MacMonitor/` (0700), files 0600. `usage.json` contains numeric daily aggregates plus rollout filenames/checkpoints, not conversation text. Long-term usage is retained without automatic expiry; import only runs when the panel opens. If source logs are deleted before import, missing data cannot be recovered. `benchmarks.json` contains seven days of numeric network results, pruned on open and after a new test. Delete the local directory to reset; never commit or share it. Import does not modify Codex logs.
+Install the ChatGPT desktop app in `/Applications` or put the official Codex CLI in a standard Homebrew bin directory. Use Codex's official device sign-in to authorize the dedicated profile once. The environment override applies only to this command.
 
-The conservative parser accepts matching cumulative and last-request increments, skips duplicates, ambiguous jumps, resets, oversized lines and explicit forks. Unmarked copied history, newer/paginated log formats, alternate CODEX_HOME locations, file replacements and incomplete records can make totals inaccurate or incomplete. The importer does not claim exact accounting. It scans original logs on first use; subsequent imports seek to stored offsets. Initial IO can be significant for large histories. No background monitoring while the menu is closed is intended; verify actual SwiftUI lifecycle and process cleanup on a Mac.
+```sh
+profile="$HOME/Library/Application Support/MacMonitor/Codex"
+mkdir -p -m 700 "$profile"
+CODEX_HOME="$profile" codex login --device-auth \
+  -c 'forced_login_method="chatgpt"' \
+  -c 'cli_auth_credentials_store="keyring"' \
+  -c 'analytics.enabled=false'
+```
 
-## Portability
+The Codex button sends one synthetic counting prompt through the local [Codex App Server](https://learn.chatgpt.com/docs/app-server). The process uses stdio and a temporary turn with shell tools, web search, plugins and hooks disabled. The benchmark checks for managed ChatGPT authentication before submitting a turn. API-key authentication is rejected. It can consume subscription quota.
 
-`MonitorCore` is a Swift package with Foundation-only parsing and storage, independent of SwiftUI. The JSON format is versioned. Other hosts can use the schema or add a small CLI adapter later, without changing persisted data. No Paperclip dependency.
+First-token latency measures the interval from submitting the turn to receiving the first visible text delta. Token/s divides the server-reported output tokens minus reasoning tokens by the span between the first and last visible deltas. Streaming buffers and model changes affect both values.
 
-## Security
+## Network
 
-See SECURITY.md. The repository must contain source code and synthetic test data only. No credentials, session logs, device identifiers or personal usage data.
+The manual test measures single-stream HTTPS download and upload throughput and median idle HTTP round-trip time against [Cloudflare's measurement endpoints](https://developers.cloudflare.com/network-quality/reference/measurement-endpoints/). A run transfers up to roughly 5.3 MB each way using generated test bytes. The endpoint receives the normal source IP for the connection. Interface rates come from local OS byte counters for active physical Ethernet and Wi-Fi interfaces. VPN traffic is visible on the underlying interface.
 
-References: [macmon](https://github.com/vladkens/macmon), [networkQuality manual](https://manp.gs/mac/8/networkQuality), [Codex App Server](https://developers.openai.com/codex/app-server/).
+## Local data and portability
+
+Private files are stored under `~/Library/Application Support/MacMonitor/`. The app writes JSON with owner-only access. Benchmark results expire after seven days. Hardware samples never reach disk.
+
+Codex usage is aggregated daily in UTC from the default local rollout and archive directories. The first import scans the existing logs in a short-lived worker process. Later imports seek to the last complete line. Anonymous file digests and offsets prevent duplicate imports when the same rollout is archived. The app only saves numerical totals and import checkpoints, including cached input and reasoning output as subsets. The success rate uses observed completed and failed turns with a supported terminal signal. Interrupted and ambiguous turns are excluded. Forks and ambiguous counter resets are skipped to avoid counting inherited tokens. Totals cover available local history. Data deleted before import cannot be recovered.
+
+The `MonitorCore` package exposes Codable snapshots independent of the UI. ChatGPT and Work usage source fields are reserved. This version uses only the Codex local rollout source.
+
+See [SECURITY.md](SECURITY.md) for the file and process boundaries.

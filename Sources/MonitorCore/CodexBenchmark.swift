@@ -1,0 +1,196 @@
+#if os(macOS)
+import Foundation
+
+public struct CodexResult: Codable, Sendable {
+    public let date: Date
+    public let tokensPerSecond: Double
+    public let firstVisibleTokenMilliseconds: Double
+    public let visibleOutputTokens: Int
+}
+
+public enum CodexBenchmarkError: Error {
+    case cliUnavailable, subscriptionRequired, unsafeConfiguration, incomplete
+}
+
+/// The CLI owns its dedicated profile and Keychain authorization. Only local stdio is used.
+public enum CodexBenchmark {
+    private static let executables = [
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex"
+    ]
+
+    public static func run() throws -> CodexResult {
+        guard let executable = executables.first(where: FileManager.default.isExecutableFile(atPath:)) else {
+            throw CodexBenchmarkError.cliUnavailable
+        }
+        let profile = try LocalStore.directory().appendingPathComponent("Codex", isDirectory: true)
+        try LocalStore.ensurePrivateDirectory(profile)
+        let untrusted = ["config.toml", "AGENTS.md", "AGENTS.override.md", "hooks.json"]
+        guard !untrusted.contains(where: { FileManager.default.fileExists(atPath: profile.appendingPathComponent($0).path) }) else {
+            throw CodexBenchmarkError.unsafeConfiguration
+        }
+        let cwd = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try LocalStore.ensurePrivateDirectory(cwd)
+        defer { try? FileManager.default.removeItem(at: cwd) }
+
+        let safeEndpoint = "https://chatgpt.com/backend-api/"
+        let settings = [
+            "model_provider=\"openai\"", "forced_login_method=\"chatgpt\"",
+            "chatgpt_base_url=\"\(safeEndpoint)\"", "cli_auth_credentials_store=\"keyring\"",
+            "analytics.enabled=false", "feedback.enabled=false", "history.persistence=\"none\"",
+            "web_search=\"disabled\"", "project_doc_max_bytes=0",
+            "model_reasoning_effort=\"low\"", "service_tier=\"default\"",
+            "features.rollout_budget.enabled=true", "features.rollout_budget.limit_tokens=8000"
+        ]
+        let disabled = [
+            "shell_tool", "hooks", "plugins", "apps", "remote_plugin", "goals", "view_image",
+            "shell_snapshot", "skill_mcp_dependency_install", "prevent_idle_sleep", "ultrafast_mode"
+        ]
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["app-server", "--listen", "stdio://"]
+            + settings.flatMap { ["-c", $0] }
+            + disabled.flatMap { ["--disable", $0] }
+        process.currentDirectoryURL = cwd
+        process.environment = ProcessRunner.environment.merging(["CODEX_HOME": profile.path, "RUST_LOG": "off"]) { _, value in value }
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+
+        try process.run()
+        let timeout = ProcessRunner.watchdog(process, after: 65)
+        defer {
+            timeout.cancel()
+            ProcessRunner.stop(process)
+            process.waitUntilExit()
+        }
+
+        let rpc = RPC(input: input.fileHandleForWriting, output: output.fileHandleForReading)
+        _ = try rpc.call("initialize", id: 1, params: ["clientInfo": ["name": "mac_monitor", "version": "0.1.0"]])
+        try rpc.send("initialized")
+        let configResult = try rpc.call("config/read", id: 2, params: ["includeLayers": false, "cwd": cwd.path])
+        guard let config = configResult["config"] as? Object,
+              config["model_provider"] as? String == "openai",
+              config["forced_login_method"] as? String == "chatgpt",
+              config["chatgpt_base_url"] as? String == safeEndpoint,
+              config["web_search"] as? String == "disabled",
+              (config["analytics"] as? Object)?["enabled"] as? Bool == false,
+              (config["mcp_servers"] as? [String: Object] ?? [:]).values.allSatisfy({ $0["enabled"] as? Bool == false }) else {
+            throw CodexBenchmarkError.unsafeConfiguration
+        }
+        let accountResult = try rpc.call("account/read", id: 3, params: ["refreshToken": false])
+        guard (accountResult["account"] as? Object)?["type"] as? String == "chatgpt",
+              accountResult["requiresOpenaiAuth"] as? Bool == true else {
+            throw CodexBenchmarkError.subscriptionRequired
+        }
+        let start = try rpc.call("thread/start", id: 4, params: [
+            "modelProvider": "openai", "cwd": cwd.path, "ephemeral": true,
+            "approvalPolicy": "never", "sandbox": "read-only",
+            "baseInstructions": "Return only the requested synthetic test text. Do not use tools.",
+            "developerInstructions": "Return plain text."
+        ])
+        guard let thread = start["thread"] as? Object, let id = thread["id"] as? String,
+              thread["ephemeral"] as? Bool == true, start["modelProvider"] as? String == "openai",
+              start["approvalPolicy"] as? String == "never",
+              (start["sandbox"] as? Object)?["type"] as? String == "readOnly",
+              (start["instructionSources"] as? [String] ?? []).isEmpty else {
+            throw CodexBenchmarkError.unsafeConfiguration
+        }
+
+        let started = ProcessInfo.processInfo.systemUptime
+        try rpc.send("turn/start", id: 5, params: [
+            "threadId": id,
+            "input": [["type": "text", "text": "Write the integers 1 through 256, in order, separated by single spaces. No other text.", "text_elements": []]]
+        ])
+        var first: TimeInterval?
+        var last: TimeInterval?
+        var visibleTokens = 0
+        while let message = try rpc.next() {
+            if message["error"] != nil || (message["id"] != nil && message["method"] != nil) {
+                throw CodexBenchmarkError.incomplete
+            }
+            guard let params = message["params"] as? Object, params["threadId"] as? String == id else { continue }
+            switch message["method"] as? String {
+            case "item/agentMessage/delta":
+                guard let delta = params["delta"] as? String, !delta.isEmpty else { continue }
+                let now = ProcessInfo.processInfo.systemUptime
+                first = first ?? now
+                last = now
+            case "item/started":
+                if let type = (params["item"] as? Object)?["type"] as? String,
+                   !["userMessage", "agentMessage", "reasoning"].contains(type) {
+                    throw CodexBenchmarkError.unsafeConfiguration
+                }
+            case "thread/tokenUsage/updated":
+                if let total = (params["tokenUsage"] as? Object)?["total"] as? Object,
+                   let output = total["outputTokens"] as? Int, let reasoning = total["reasoningOutputTokens"] as? Int,
+                   output >= reasoning, reasoning >= 0 {
+                    visibleTokens = output - reasoning
+                }
+            case "turn/completed":
+                guard (params["turn"] as? Object)?["status"] as? String == "completed",
+                      let first, let last, last > first, visibleTokens > 0 else {
+                    throw CodexBenchmarkError.incomplete
+                }
+                return CodexResult(date: Date(), tokensPerSecond: Double(visibleTokens) / (last - first),
+                                   firstVisibleTokenMilliseconds: (first - started) * 1000,
+                                   visibleOutputTokens: visibleTokens)
+            default: break
+            }
+        }
+        throw CodexBenchmarkError.incomplete
+    }
+}
+
+private typealias Object = [String: Any]
+
+private final class RPC {
+    private let input: FileHandle
+    private let output: FileHandle
+    private var pending = Data()
+
+    init(input: FileHandle, output: FileHandle) {
+        self.input = input
+        self.output = output
+    }
+
+    func send(_ method: String, id: Int? = nil, params: Object = [:]) throws {
+        var message: Object = ["method": method, "params": params]
+        if let id { message["id"] = id }
+        var bytes = try JSONSerialization.data(withJSONObject: message)
+        bytes.append(10)
+        try input.write(contentsOf: bytes)
+    }
+
+    func call(_ method: String, id: Int, params: Object) throws -> Object {
+        try send(method, id: id, params: params)
+        while let message = try next() {
+            if message["id"] != nil && message["method"] != nil {
+                throw CodexBenchmarkError.unsafeConfiguration
+            }
+            if message["id"] as? Int == id, let result = message["result"] as? Object { return result }
+            if message["id"] as? Int == id { break }
+        }
+        throw CodexBenchmarkError.incomplete
+    }
+
+    func next() throws -> Object? {
+        while true {
+            if let end = pending.firstIndex(of: 10) {
+                let json = try JSONSerialization.jsonObject(with: pending.prefix(upTo: end)) as? Object
+                pending.removeSubrange(...end)
+                guard let json else { throw CodexBenchmarkError.incomplete }
+                return json
+            }
+            guard pending.count < 1_048_576 else { throw CodexBenchmarkError.incomplete }
+            // availableData returns as soon as a pipe message is available.
+            let chunk = output.availableData
+            guard !chunk.isEmpty else { return nil }
+            pending.append(chunk)
+        }
+    }
+}
+#endif

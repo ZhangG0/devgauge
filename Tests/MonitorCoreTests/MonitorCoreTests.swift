@@ -35,4 +35,30 @@ final class MonitorCoreTests: XCTestCase {
         ledger.apply(Data("{\"type\":\"session_meta\",\"payload\":{\"forked_from_id\":\"synthetic\"}}".utf8), cursor: &cursor)
         XCTAssertTrue(cursor.forked)
     }
+    func testLegacyTurnOutcomesAndCompactRecordFilter() {
+        var ledger = Ledger()
+        var cursor = Cursor()
+        func event(_ payload: String) {
+            ledger.apply(Data(#"{"timestamp":"2026-01-01T23:58:06.123Z","type":"event_msg","payload":"#.utf8) + Data(payload.utf8) + Data("}".utf8), cursor: &cursor)
+        }
+        event(#"{"type":"task_started"}"#)
+        event(#"{"type":"agent_message","message":"synthetic ignored"}"#)
+        event(#"{"type":"task_complete","last_agent_message":"synthetic final answer"}"#)
+        event(#"{"type":"task_started"}"#)
+        event(#"{"type":"error","will_retry":false}"#)
+        event(#"{"type":"turn_aborted"}"#)
+        let result = ledger.summary()
+        XCTAssertEqual(result.completed, 1)
+        XCTAssertEqual(result.failed, 1)
+        XCTAssertEqual(result.completionRate, 0.5)
+    }
+
+    func testFailedNetworkTransferIsNotZeroMbps() throws {
+        let data = Data(#"{"dl_throughput":12000000,"ul_throughput":0,"base_rtt":23.5,"status_code":"413"}"#.utf8)
+        let result = try NetworkResult(data: data)
+        XCTAssertEqual(result.downloadMbps, 12)
+        XCTAssertNil(result.uploadMbps)
+        XCTAssertEqual(result.idleMs, 23.5)
+    }
+
 }

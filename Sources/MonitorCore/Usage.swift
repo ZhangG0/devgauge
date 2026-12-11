@@ -1,4 +1,13 @@
 import Foundation
+import CoreFoundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 public struct Usage: Codable, Equatable, Sendable {
     public var input: Int64 = 0, cached: Int64 = 0, output: Int64 = 0, reasoning: Int64 = 0
@@ -12,7 +21,7 @@ public struct Usage: Codable, Equatable, Sendable {
     }
     static func tokens(_ obj: [String: Any]) -> Usage? {
         func number(_ key: String) -> Int64? {
-            guard let x = obj[key] as? NSNumber, x.doubleValue >= 0, x.doubleValue <= 1e12, x.doubleValue.rounded() == x.doubleValue else { return nil }
+            guard let x = obj[key] as? NSNumber, CFGetTypeID(x) != CFBooleanGetTypeID(), x.doubleValue >= 0, x.doubleValue <= 1e12, x.doubleValue.rounded() == x.doubleValue else { return nil }
             return x.int64Value
         }
         guard let i = number("input_tokens"), let o = number("output_tokens") else { return nil }
@@ -32,6 +41,7 @@ public struct Cursor: Codable, Sendable {
     var cumulative: Usage?
     var forked = false
     var turnOpen = false
+    var terminalError: Bool?
 }
 
 /// Numeric daily totals and import checkpoints only. UTC day boundaries are stable across travel.
@@ -41,22 +51,51 @@ public struct Ledger: Codable, Sendable {
     private var cursors: [String: Cursor] = [:]
     public private(set) var skippedRecords = 0
     public init() {}
-    public static func day(_ date: Date) -> String { String(ISO8601DateFormatter().string(from: date).prefix(10)) }
-    public func summary(from day: String? = nil) -> Usage {
-        days.reduce(into: Usage()) { result, item in if day == nil || item.key >= day! { result.add(item.value) } }
+    public static func day(_ date: Date) -> String {
+        String(date.formatted(.iso8601.year().month().day().dateSeparator(.dash)).prefix(10))
+    }
+
+    private static let typeMarker = Data("\"type\":\"".utf8)
+    private static let payloadMarker = Data("\"payload\":{\"type\":\"".utf8)
+    private static let eventType = Data("\"type\":\"event_msg\"".utf8)
+    private static let commonIgnored = ["response_item", "turn_context", "compacted"].map {
+        Data("\"type\":\"\($0)\"".utf8)
+    }
+    private static let trackedEvents: Set<String> = [
+        "token_count", "task_started", "task_complete", "task_failed", "turn_aborted", "error"
+    ]
+    private static let trackedMarkers = trackedEvents.map { Data("\"type\":\"\($0)\"".utf8) }
+
+    public func summary(from start: String? = nil, through end: String? = nil) -> Usage {
+        days.reduce(into: Usage()) { result, item in
+            if let start, item.key < start { return }
+            if let end, item.key > end { return }
+            result.add(item.value)
+        }
     }
     // Called with a complete newline-delimited record. Never store message contents.
     mutating func apply(_ line: Data, cursor: inout Cursor) {
+        // Codex emits compact JSON with the root type before the payload. Drop known non-metric records
+        // before materializing their potentially large message fields.
+        let prefix = line.prefix(320)
+        if let firstType = prefix.range(of: Self.typeMarker)?.lowerBound {
+            let typeAndPayload = prefix.suffix(from: firstType)
+            if Self.commonIgnored.contains(where: { typeAndPayload.starts(with: $0) }) { return }
+            if typeAndPayload.starts(with: Self.eventType),
+               let payload = prefix.suffix(from: firstType + Self.eventType.count).range(of: Self.payloadMarker),
+               let quote = prefix.suffix(from: payload.upperBound).firstIndex(of: 34),
+               !Self.trackedMarkers.contains(where: { prefix[(payload.upperBound - Self.typeMarker.count)...quote].elementsEqual($0) }) { return }
+        }
         guard let root = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any], let type = root["type"] as? String, let payload = root["payload"] as? [String: Any] else { skippedRecords += 1; return }
         if type == "session_meta" {
             if payload["forked_from_id"] is String || payload["forkedFromId"] is String { cursor.forked = true }
             return
         }
         guard !cursor.forked, type == "event_msg", let event = payload["type"] as? String else { return }
-        guard ["token_count", "task_started", "task_complete", "task_failed", "turn_aborted"].contains(event) else { return }
+        guard Self.trackedEvents.contains(event) else { return }
         guard let raw = root["timestamp"] as? String, raw.count >= 10 else { skippedRecords += 1; return }
-        let parser = ISO8601DateFormatter(); parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        guard let date = parser.date(from: raw) ?? ISO8601DateFormatter().date(from: raw) else { skippedRecords += 1; return }
+        guard let date = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw))
+            ?? (try? Date.ISO8601FormatStyle().parse(raw)) else { skippedRecords += 1; return }
         let key = Self.day(date); var u = Usage()
         switch event {
         case "token_count":
@@ -69,39 +108,105 @@ public struct Ledger: Codable, Sendable {
             // Refuse ambiguous cumulative jumps, inherited usage, and resets rather than inventing consumption.
             guard increment == last else { skippedRecords += 1; return }
             u = increment
-        case "task_started": cursor.turnOpen = true; return
+        case "task_started":
+            cursor.turnOpen = true
+            cursor.terminalError = nil
+            return
+        case "error":
+            if cursor.turnOpen, payload["will_retry"] as? Bool == false { cursor.terminalError = true }
+            return
         case "task_complete":
             guard cursor.turnOpen else { return }; cursor.turnOpen = false
             if let status = payload["status"] as? String {
                 if status == "completed" { u.completed = 1 } else if status == "failed" { u.failed = 1 } else if status == "interrupted" { u.interrupted = 1 } else { u.unknown = 1 }
-            } else { u.unknown = 1 } // A legacy task_complete alone does not prove success.
+            } else if cursor.terminalError == true || (payload["error"] != nil && !(payload["error"] is NSNull)) {
+                u.failed = 1
+            } else if payload["error"] is NSNull || (payload["last_agent_message"] as? String)?.isEmpty == false {
+                u.completed = 1
+            } else {
+                u.unknown = 1
+            }
+            cursor.terminalError = nil
         case "task_failed": guard cursor.turnOpen else { return }; cursor.turnOpen = false; u.failed = 1
-        case "turn_aborted": guard cursor.turnOpen else { return }; cursor.turnOpen = false; u.interrupted = 1
+        case "turn_aborted":
+            guard cursor.turnOpen else { return }
+            cursor.turnOpen = false
+            if cursor.terminalError == true || (payload["error"] != nil && !(payload["error"] is NSNull)) {
+                u.failed = 1
+            } else {
+                u.interrupted = 1
+            }
+            cursor.terminalError = nil
         default: return
         }
         days[key, default: Usage()].add(u)
     }
     /// Read only complete lines. Fixed-size chunks; very large lines are discarded without retaining their contents.
     public mutating func ingest(_ url: URL) throws {
-        let rv = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        guard rv.isRegularFile == true, rv.isSymbolicLink != true, url.lastPathComponent.hasPrefix("rollout-"), url.pathExtension == "jsonl" else { return }
-        let key = url.lastPathComponent // remains stable when Codex archives the same rollout
-        var cursor = cursors[key] ?? Cursor()
-        guard UInt64(rv.fileSize ?? 0) >= cursor.offset else { skippedRecords += 1; return }
-        let h = try FileHandle(forReadingFrom: url); defer { try? h.close() }
-        try h.seek(toOffset: cursor.offset)
-        var buffer = Data(), dropping = false, position = cursor.offset
-        while let chunk = try h.read(upToCount: 65536), !chunk.isEmpty {
-            for byte in chunk {
-                position += 1
-                if byte == 10 {
-                    if dropping { skippedRecords += 1 } else if !buffer.isEmpty { apply(buffer, cursor: &cursor) }
-                    buffer.removeAll(keepingCapacity: true); dropping = false; cursor.offset = position
-                } else if !dropping {
-                    if buffer.count >= 1_048_576 { buffer.removeAll(keepingCapacity: false); dropping = true } else { buffer.append(byte) }
+        let filename = url.lastPathComponent
+        guard filename.hasPrefix("rollout-"), url.pathExtension == "jsonl" else { return }
+        let file = try LocalStore.openPrivateRegularFile(url)
+        defer { try? file.handle.close() }
+
+        #if canImport(CryptoKit)
+        let key = Data(SHA256.hash(data: Data(filename.utf8)).prefix(16)).base64EncodedString()
+        #else
+        let key = filename
+        #endif
+        var cursor = cursors[key] ?? cursors[filename] ?? Cursor()
+        guard file.size >= cursor.offset else { return }
+        if file.size > cursor.offset {
+            try file.handle.seek(toOffset: cursor.offset)
+            var pending = Data()
+            var dropping = false
+            var position = cursor.offset
+            var buffer = Data(count: 65_536)
+            while position < file.size {
+                let requested = min(buffer.count, Int(clamping: file.size - position))
+                let count = buffer.withUnsafeMutableBytes {
+                    read(file.handle.fileDescriptor, $0.baseAddress, requested)
                 }
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if count == 0 { break }
+                let chunk = buffer.prefix(count)
+                func consumeChunk() {
+                    var start = chunk.startIndex
+                    while start < chunk.endIndex {
+                        let newline = chunk[start...].firstIndex(of: 10)
+                        let end = newline ?? chunk.endIndex
+                        if !dropping {
+                            if pending.count + (end - start) > 1_048_576 {
+                                pending.removeAll(keepingCapacity: false)
+                                dropping = true
+                            } else {
+                                pending.append(contentsOf: chunk[start..<end])
+                            }
+                        }
+                        position += UInt64(end - start)
+                        guard let newline else { break }
+                        if dropping {
+                            skippedRecords += 1
+                        } else if !pending.isEmpty {
+                            apply(pending, cursor: &cursor)
+                        }
+                        pending.removeAll(keepingCapacity: true)
+                        dropping = false
+                        position += 1
+                        cursor.offset = position
+                        start = newline + 1
+                    }
+                }
+                #if canImport(Darwin)
+                autoreleasepool { consumeChunk() }
+                #else
+                consumeChunk()
+                #endif
             }
         }
+        if key != filename { cursors.removeValue(forKey: filename) }
         cursors[key] = cursor
     }
 }
@@ -110,22 +215,69 @@ public enum LocalStore {
     public static func directory() throws -> URL {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let path = home.appendingPathComponent("Library/Application Support/MacMonitor", isDirectory: true)
-        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let rv = try path.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        guard rv.isDirectory == true, rv.isSymbolicLink != true else { throw CocoaError(.fileWriteInvalidFileName) }
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
+        try ensurePrivateDirectory(path)
         return path
     }
+    static func ensurePrivateDirectory(_ path: URL) throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: path.path) {
+            try fm.createDirectory(at: path, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        }
+        let rv = try path.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard rv.isDirectory == true, rv.isSymbolicLink != true else { throw CocoaError(.fileWriteInvalidFileName) }
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
+    }
+    static func openPrivateRegularFile(_ url: URL) throws -> (handle: FileHandle, size: UInt64) {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var metadata = stat()
+        guard fstat(fd, &metadata) == 0, (metadata.st_mode & S_IFMT) == S_IFREG,
+              metadata.st_uid == getuid(), metadata.st_size >= 0 else {
+            close(fd)
+            throw CocoaError(.fileReadNoPermission)
+        }
+        return (FileHandle(fileDescriptor: fd, closeOnDealloc: true), UInt64(metadata.st_size))
+    }
+
     public static func load<T: Decodable>(_ type: T.Type, from url: URL) throws -> T? {
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        guard try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]).isSymbolicLink != true else { throw CocoaError(.fileReadNoPermission) }
-        return try JSONDecoder().decode(type, from: Data(contentsOf: url))
+        do {
+            let file = try openPrivateRegularFile(url)
+            defer { try? file.handle.close() }
+            return try JSONDecoder().decode(type, from: file.handle.readToEnd() ?? Data())
+        } catch let error as POSIXError where error.code == .ENOENT {
+            return nil
+        }
     }
     public static func save<T: Encodable>(_ value: T, to url: URL) throws {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         try encoder.encode(value).write(to: url, options: [.atomic])
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
+    public static func refreshUsage() throws -> UsageSummary {
+        let folder = try directory()
+        let lock = open(folder.appendingPathComponent("usage.lock").path, O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_RDWR | O_NONBLOCK, 0o600)
+        guard lock >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        defer { close(lock) }
+        var metadata = stat()
+        guard fstat(lock, &metadata) == 0, (metadata.st_mode & S_IFMT) == S_IFREG,
+              metadata.st_uid == getuid(), flock(lock, LOCK_EX) == 0 else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let location = folder.appendingPathComponent("usage.json")
+        var ledger = try load(Ledger.self, from: location) ?? Ledger()
+        guard ledger.version == 1 else { throw CocoaError(.fileReadCorruptFile) }
+        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+        let values = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard values.isDirectory == true, values.isSymbolicLink != true else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        try importUsage(root: root, ledger: &ledger)
+        try save(ledger, to: location)
+        return UsageSummary(ledger)
+    }
+
     public static func importUsage(root: URL, ledger: inout Ledger) throws {
         for sub in ["sessions", "archived_sessions"] {
             let base = root.appendingPathComponent(sub, isDirectory: true)
@@ -134,8 +286,40 @@ public enum LocalStore {
             guard let files = FileManager.default.enumerator(at: base, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
             for case let url as URL in files {
                 if try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true { files.skipDescendants(); continue }
-                if url.pathExtension == "jsonl", url.lastPathComponent.hasPrefix("rollout-") { try ledger.ingest(url) }
+                if url.pathExtension == "jsonl", url.lastPathComponent.hasPrefix("rollout-") {
+                    do {
+                        try ledger.ingest(url)
+                    } catch let error as POSIXError where error.code == .ENOENT {
+                        // Codex can move an active rollout to the archive while enumeration is in progress.
+                        continue
+                    }
+                }
             }
         }
     }
+}
+
+/// Small display/export snapshot. Import checkpoints stay in the on-disk ledger.
+public struct UsageSummary: Codable, Sendable {
+    public let today: Usage
+    public let week: Usage
+    public let all: Usage
+    public let skippedRecords: Int
+    public let source: UsageSource
+    public let chatGPTSource: UsageSource?
+    public let workSource: UsageSource?
+
+    public init(_ ledger: Ledger, now: Date = Date()) {
+        today = ledger.summary(from: Ledger.day(now), through: Ledger.day(now))
+        week = ledger.summary(from: Ledger.day(now.addingTimeInterval(-6 * 86_400)), through: Ledger.day(now))
+        all = ledger.summary()
+        skippedRecords = ledger.skippedRecords
+        source = .codexLocalRollout
+        chatGPTSource = nil
+        workSource = nil
+    }
+}
+
+public enum UsageSource: String, Codable, Sendable {
+    case codexLocalRollout
 }
