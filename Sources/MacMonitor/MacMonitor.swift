@@ -206,6 +206,15 @@ struct Panel: View {
         button.target = self
         button.action = #selector(togglePanel)
         model.restoreBenchmarks()
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(suspendPanel(_:)),
+                              name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(suspendPanel(_:)),
+                              name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+    }
+
+    @objc private func suspendPanel(_ notification: Notification) {
+        panel?.close()
     }
 
     @objc private func togglePanel() {
@@ -213,7 +222,7 @@ struct Panel: View {
             panel.performClose(nil)
             return
         }
-        guard let button = item.button else { return }
+        guard let button = item.button, CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
         let panel = NSPopover()
         panel.behavior = .transient
         panel.delegate = self

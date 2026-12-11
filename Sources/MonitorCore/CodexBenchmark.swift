@@ -35,12 +35,16 @@ public enum CodexBenchmark {
         defer { try? FileManager.default.removeItem(at: cwd) }
 
         let safeEndpoint = "https://chatgpt.com/backend-api/"
+        let pathEncoder = JSONEncoder()
+        pathEncoder.outputFormatting = .withoutEscapingSlashes
+        let scratchPath = String(decoding: try pathEncoder.encode(cwd.path), as: UTF8.self)
         let settings = [
             "model_provider=\"openai\"", "forced_login_method=\"chatgpt\"",
             "chatgpt_base_url=\"\(safeEndpoint)\"", "cli_auth_credentials_store=\"keyring\"",
             "analytics.enabled=false", "feedback.enabled=false", "history.persistence=\"none\"",
             "web_search=\"disabled\"", "project_doc_max_bytes=0",
             "model_reasoning_effort=\"low\"", "service_tier=\"default\"",
+            "sqlite_home=\(scratchPath)", "log_dir=\(scratchPath)",
             "features.rollout_budget.enabled=true", "features.rollout_budget.limit_tokens=8000"
         ]
         let disabled = [
