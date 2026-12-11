@@ -44,8 +44,7 @@ public enum CodexBenchmark {
             "analytics.enabled=false", "feedback.enabled=false", "history.persistence=\"none\"",
             "web_search=\"disabled\"", "project_doc_max_bytes=0",
             "model_reasoning_effort=\"low\"", "service_tier=\"default\"",
-            "sqlite_home=\(scratchPath)", "log_dir=\(scratchPath)",
-            "features.rollout_budget.enabled=true", "features.rollout_budget.limit_tokens=8000"
+            "sqlite_home=\(scratchPath)", "log_dir=\(scratchPath)"
         ]
         let disabled = [
             "shell_tool", "hooks", "plugins", "apps", "remote_plugin", "goals", "view_image",
