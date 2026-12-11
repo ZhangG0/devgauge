@@ -1,0 +1,16 @@
+.build/
+.swiftpm/
+DerivedData/
+*.app/
+*.dmg
+*.xcuserstate
+.DS_Store
+.env*
+*.pem
+*.key
+*.sqlite*
+*.jsonl
+usage.json
+benchmarks.json
+auth.json
+.codex/
