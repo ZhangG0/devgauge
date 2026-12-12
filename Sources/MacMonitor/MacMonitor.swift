@@ -195,7 +195,21 @@ struct Panel: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
-            HStack { Text("Mac Monitor").font(.headline); Spacer(); Menu { Button("退出") { NSApp.terminate(nil) } } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).frame(width: 24) }
+            HStack {
+                Text("Mac Monitor").font(.headline)
+                Spacer()
+                Button {
+                    NSApp.terminate(nil)
+                } label: {
+                    Image(systemName: "power")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 26, height: 24)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("退出 Mac Monitor")
+                .help("退出 Mac Monitor")
+            }
             Divider()
             Text("系统").font(.headline)
             metric("CPU", model.hardware?.cpu_active_ratio.map { $0 * 100 }, suffix: "%")
@@ -287,6 +301,7 @@ struct Panel: View {
     private let model = Model()
     private var panel: NSPopover?
     private var sampling: Task<Void, Never>?
+    private var statusMenuMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let button = item.button else { return }
@@ -295,12 +310,35 @@ struct Panel: View {
         button.toolTip = "Mac Monitor"
         button.target = self
         button.action = #selector(togglePanel)
+        statusMenuMonitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { [weak self, weak button] event in
+            guard let self, let button, let window = button.window,
+                  event.window === window,
+                  event.type == .rightMouseDown || event.modifierFlags.contains(.control),
+                  button.bounds.contains(button.convert(event.locationInWindow, from: nil)) else { return event }
+            self.showStatusMenu(event, for: button)
+            return nil
+        }
         model.restoreBenchmarks()
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(suspendPanel(_:)),
                               name: NSWorkspace.screensDidSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(suspendPanel(_:)),
                               name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let statusMenuMonitor { NSEvent.removeMonitor(statusMenuMonitor) }
+        sampling?.cancel()
+        model.cancelCodexLogin()
+    }
+
+    private func showStatusMenu(_ event: NSEvent, for button: NSStatusBarButton) {
+        panel?.close()
+        let menu = NSMenu()
+        let quit = NSMenuItem(title: "退出 Mac Monitor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        quit.target = NSApp
+        menu.addItem(quit)
+        NSMenu.popUpContextMenu(menu, with: event, for: button)
     }
 
     @objc private func suspendPanel(_ notification: Notification) {
