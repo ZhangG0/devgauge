@@ -239,7 +239,8 @@ struct DashboardSettings: View {
                         Button("Open Login Items Settings") { SMAppService.openSystemSettingsLoginItems() }
                     }
                     if loginError { Text("Could not update the login item.").foregroundStyle(.secondary) }
-                }.padding(.vertical, 6)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
             }
             GroupBox("Device identity") {
                 VStack(alignment: .leading, spacing: 12) {
@@ -250,7 +251,8 @@ struct DashboardSettings: View {
                     }
                     Text("Use an alias you are comfortable sharing with people who can access your selected folder.")
                         .font(.caption).foregroundStyle(.secondary)
-                }.padding(.vertical, 6)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
             }
             GroupBox("Notifications") {
                 VStack(alignment: .leading, spacing: 12) {
@@ -260,7 +262,8 @@ struct DashboardSettings: View {
                     Stepper("Alert below \(quotaThreshold)% quota remaining", value: $quotaThreshold, in: 1...50)
                     Text("The app checks quota alerts when you refresh limits. macOS Focus controls delivery.")
                         .font(.caption).foregroundStyle(.secondary)
-                }.padding(.vertical, 6)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
             }
             GroupBox("Local data") {
                 VStack(alignment: .leading, spacing: 8) {
@@ -278,9 +281,11 @@ struct DashboardSettings: View {
                     if exportError { Text("Could not export local usage.").foregroundStyle(.secondary) }
                     Text("Exports numerical UTC totals. Import checkpoints and shared device data stay out of the file.")
                         .font(.caption).foregroundStyle(.secondary)
-                }.padding(.vertical, 6)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
             }
         }
+        .frame(maxWidth: 590, alignment: .leading)
         .onAppear { loginState = SMAppService.mainApp.status }
         .confirmationDialog("Clear Mac Monitor usage?", isPresented: $showClearConfirmation) {
             Button("Clear Usage and Pause Import", role: .destructive) {

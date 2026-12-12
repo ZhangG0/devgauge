@@ -479,7 +479,7 @@ struct Panel: View {
             window.contentViewController = host
             window.setContentSize(NSSize(width: 920, height: 660))
             window.minSize = NSSize(width: 695, height: 490)
-            window.title = String(localized: "Mac Monitor Dashboard")
+            window.title = "Mac Monitor"
             window.isReleasedWhenClosed = false
             window.delegate = self
             if !window.setFrameUsingName("MacMonitorDashboard") { window.center() }

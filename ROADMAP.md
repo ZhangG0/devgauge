@@ -6,7 +6,8 @@ Mac Monitor currently focuses on local Codex usage, official Codex quota and man
 
 - Validate the private-folder workflow across two physical Macs, including iCloud delay, offline returns, device reinstall and conflicting copies. Snapshots show device-local totals until a privacy-preserving identity scheme can deduplicate copied sessions. Account quotas remain on the signed-in Mac.
 - Evaluate projects, models and accounts as optional analysis dimensions when a reliable source and safe aliases are available.
-- Measure importer cost on long histories before changing the storage engine. The current JSON ledger retains aggregates and supports recovery. SQLite is a candidate if measured write or query costs justify a verified and reversible migration.
+- The importer still enumerates the session and archive directories during refresh. File stamps skip reopening unchanged completed logs. An FSEvents-backed index would need to reconcile missed events and archived files after launch. Evaluate it on long histories before introducing a persistent index.
+- Keep the JSON ledger while aggregate queries and writes stay small. Consider SQLite if measured costs justify a verified, reversible migration.
 - Consider LAN, self-hosted and web views after validating the existing server-free workflow. These transports are not implemented.
 - Evaluate Developer ID signing and notarization for prebuilt releases.
 

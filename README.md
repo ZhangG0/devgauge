@@ -10,6 +10,10 @@ Mac Monitor is a native macOS menu bar monitor for Apple silicon. Check CPU, GPU
 - **Network** separates live interface traffic from an on-demand bandwidth and idle HTTP round-trip test.
 - **Settings** controls the menu bar metric, sampling intervals, open at login, opt-in alerts and local export.
 
+![Mac Monitor Dashboard settings in light appearance, shown in Chinese](docs/images/settings-light.png)
+
+[View dark appearance](docs/images/settings-dark.png)
+
 ## Build and install
 
 Use an Apple silicon Mac running macOS 14 or later and a full installation of Xcode. Install [macmon](https://github.com/vladkens/macmon) for hardware readings.
@@ -27,9 +31,9 @@ The build script produces an ad-hoc signed app. For a permanent installation, qu
 
 ## Codex quota and response benchmarks
 
-Use the official Codex CLI in a standard Homebrew location or the CLI bundled with the ChatGPT desktop app in `/Applications`. In **AI Performance**, start **Sign in with ChatGPT** and enter the device code on the official authorization page. Mac Monitor uses a separate Codex profile with Codex-managed Keychain credentials.
+Use the official Codex CLI in a standard Homebrew location or the CLI bundled with the ChatGPT desktop app in `/Applications`. In **AI Performance**, start **Sign In with ChatGPT** and enter the device code on the official authorization page. Mac Monitor uses a separate Codex profile with Codex-managed Keychain credentials.
 
-**Check Quota** queries `account/rateLimits/read` through the Codex App Server without starting a model turn. The dashboard shows the plan, buckets, windows, used and remaining percentages, reset times and last successful check as available. The result belongs to the signed-in account and stays in memory. Subscription limits come from the service. Local token totals describe only the files that Mac Monitor imported. [Codex App Server documentation](https://learn.chatgpt.com/docs/app-server)
+**Refresh Limits** queries `account/rateLimits/read` through the Codex App Server without starting a model turn. The dashboard shows the plan, buckets, windows, used and remaining percentages, reset times and last successful check as available. The result belongs to the signed-in account and stays in memory. Subscription limits come from the service. Local token totals describe only the files that Mac Monitor imported. [Codex App Server documentation](https://learn.chatgpt.com/docs/app-server)
 
 The optional benchmark sends one fixed synthetic prompt in a temporary Codex session and may consume subscription quota. It measures first visible text delta, estimated visible output tokens per second and end-to-end turn duration. The reported output count excludes reasoning tokens when calculating streaming speed. Compare recent samples from the same model alongside the Network readings. Endpoint and model differences limit what these measurements can diagnose.
 
@@ -52,6 +56,8 @@ UTC analysis includes all imported history. The local-day view groups eligible n
 The ledger and its mirror live in `~/Library/Application Support/MacMonitor/` and keep usage history without a time-based expiry. If `usage.json` is missing or corrupt, the app can recover a valid copy from `usage-backup.json`. If both copies are unreadable, the app reports the failure and leaves the files for recovery. Keep separate backups if the original logs are no longer available. Benchmark history is retained for seven days. [Security and privacy details](SECURITY.md)
 
 **Settings → Export Daily Usage** saves daily UTC counts without source paths, checkpoints, or device data. **Settings → Clear Usage** resets the active ledger and recovery mirror and pauses local import. When you resume import, any still-available Codex rollouts can be imported again.
+
+If you roll back, restore the older app and its matching pre-upgrade ledger files together. Save the current ledger separately first.
 
 ## FAQ and troubleshooting
 
