@@ -1,11 +1,13 @@
 #if os(macOS)
 import Foundation
+import CFNetwork
 
 public struct CodexResult: Codable, Sendable {
     public let date: Date
     public let tokensPerSecond: Double
     public let firstVisibleTokenMilliseconds: Double
     public let visibleOutputTokens: Int
+    public let totalModelTokens: Int?
 }
 
 public enum CodexBenchmarkError: Error {
@@ -77,6 +79,38 @@ public enum CodexBenchmark {
             && result["requiresOpenaiAuth"] as? Bool == true
     }
 
+    private static func systemProxyEnvironment(for endpoint: String) -> [String: String] {
+        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue(),
+              let url = URL(string: endpoint),
+              let authURL = URL(string: "https://auth.openai.com/") else { return [:] }
+
+        func route(_ destination: URL) -> [String: Any]? {
+            (CFNetworkCopyProxiesForURL(destination as CFURL, settings).takeRetainedValue()
+             as? [[String: Any]])?.first
+        }
+
+        func connectProxy(_ route: [String: Any]?) -> String? {
+            guard let route, let type = route[kCFProxyTypeKey as String] as? String,
+                  type == kCFProxyTypeHTTPS as String || type == kCFProxyTypeHTTP as String,
+                  route[kCFProxyUsernameKey as String] == nil, route[kCFProxyPasswordKey as String] == nil,
+                  let host = route[kCFProxyHostNameKey as String] as? String, !host.isEmpty,
+                  let port = route[kCFProxyPortNumberKey as String] as? Int, (1...65535).contains(port) else { return nil }
+            var address = URLComponents()
+            address.scheme = "http"
+            address.host = host
+            address.port = port
+            guard let url = address.url, url.host != nil, url.user == nil, url.password == nil else { return nil }
+            return url.absoluteString
+        }
+
+        guard let proxy = connectProxy(route(url)), let authRoute = route(authURL) else { return [:] }
+        if connectProxy(authRoute) == proxy { return ["HTTPS_PROXY": proxy] }
+        if authRoute[kCFProxyTypeKey as String] as? String == kCFProxyTypeNone as String {
+            return ["HTTPS_PROXY": proxy, "NO_PROXY": "auth.openai.com"]
+        }
+        return [:]
+    }
+
     private static func withServer<T>(timeout: Double, cancellation: ProcessCancellation? = nil,
                                       _ operation: (RPC) throws -> T) throws -> T {
         guard let executable = executables.first(where: FileManager.default.isExecutableFile(atPath:)) else {
@@ -116,7 +150,11 @@ public enum CodexBenchmark {
             + settings.flatMap { ["-c", $0] }
             + disabled.flatMap { ["--disable", $0] }
         process.currentDirectoryURL = cwd
-        process.environment = ProcessRunner.environment.merging(["CODEX_HOME": profile.path, "RUST_LOG": "off"]) { _, value in value }
+        var environment = ProcessRunner.environment
+        environment["CODEX_HOME"] = profile.path
+        environment["RUST_LOG"] = "off"
+        environment.merge(systemProxyEnvironment(for: safeEndpoint)) { _, value in value }
+        process.environment = environment
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -175,6 +213,7 @@ public enum CodexBenchmark {
         var first: TimeInterval?
         var last: TimeInterval?
         var visibleTokens = 0
+        var totalModelTokens: Int?
         while let message = try rpc.next() {
             if message["error"] != nil || (message["id"] != nil && message["method"] != nil) {
                 throw CodexBenchmarkError.incomplete
@@ -196,6 +235,7 @@ public enum CodexBenchmark {
                    let output = total["outputTokens"] as? Int, let reasoning = total["reasoningOutputTokens"] as? Int,
                    output >= reasoning, reasoning >= 0 {
                     visibleTokens = output - reasoning
+                    if let count = total["totalTokens"] as? Int, count >= output { totalModelTokens = count }
                 }
             case "turn/completed":
                 guard (params["turn"] as? Object)?["status"] as? String == "completed",
@@ -204,7 +244,7 @@ public enum CodexBenchmark {
                 }
                 return CodexResult(date: Date(), tokensPerSecond: Double(visibleTokens) / (last - first),
                                    firstVisibleTokenMilliseconds: (first - started) * 1000,
-                                   visibleOutputTokens: visibleTokens)
+                                   visibleOutputTokens: visibleTokens, totalModelTokens: totalModelTokens)
             default: break
             }
         }
