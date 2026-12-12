@@ -5,6 +5,7 @@
 ### Dashboard and device monitoring
 
 - Added a separate Dashboard for overview, devices, AI usage, AI performance, network and settings.
+- Reuse the menu bar popover while reopening on the same display, and stop foreground collectors when it closes.
 - Expanded private folder snapshots with device aliases and types, hardware-sample time, disk availability and thirty-day local token totals. Added snapshot status, conflict-copy selection, and confirmation before removing a device snapshot.
 - Preserve the selected folder’s last-known device readings through temporary sync failures and show the Codex collection state on each device.
 - Added optional background hardware sampling and adjustable refresh intervals. Device rows show use on the source Mac.

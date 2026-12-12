@@ -472,6 +472,7 @@ struct Panel: View {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let model = Model()
     private var panel: NSPopover?
+    private var panelHeightLimit: CGFloat?
     private var usageRefresh: Task<Void, Never>?
     private var sampling: Task<Void, Never>?
     private var localMetrics: Task<Void, Never>?
@@ -616,7 +617,7 @@ struct Panel: View {
     func windowDidDeminiaturize(_ notification: Notification) { updateCollectors() }
 
     private func updateCollectors() {
-        let foreground = panel != nil || dashboardWindow.map { $0.isVisible && !$0.isMiniaturized } == true
+        let foreground = panel?.isShown == true || dashboardWindow.map { $0.isVisible && !$0.isMiniaturized } == true
         let usageEnabled = !isSuspended && model.usageImportEnabled
         model.setUsageActive(usageEnabled && (foreground || model.group.folder != nil))
         if usageEnabled && foreground {
@@ -654,22 +655,27 @@ struct Panel: View {
     }
 
     @objc private func togglePanel() {
-        if let panel {
+        if let panel, panel.isShown {
             panel.performClose(nil)
             return
         }
         guard let button = item.button, CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
-        let panel = NSPopover()
+        let panel = self.panel ?? NSPopover()
         panel.behavior = .transient
         panel.delegate = self
         let limit = max(300, (button.window?.screen?.visibleFrame.height ?? 800) - 40)
-        let host = NSHostingController(rootView: ViewThatFits(in: .vertical) {
-            Panel(model: model, dashboard: openDashboard)
-            ScrollView { Panel(model: model, dashboard: openDashboard) }.frame(height: limit)
-        }.frame(width: 350).frame(maxHeight: limit))
-        host.sizingOptions = [.preferredContentSize]
-        panel.contentViewController = host
-        panel.contentSize = host.view.fittingSize
+        if panelHeightLimit != limit {
+            // Reuse the SwiftUI host when reopening the status popover on the same display.
+            let dashboard: () -> Void = { [weak self] in self?.openDashboard() }
+            let host = NSHostingController(rootView: ViewThatFits(in: .vertical) {
+                Panel(model: model, dashboard: dashboard)
+                ScrollView { Panel(model: model, dashboard: dashboard) }.frame(height: limit)
+            }.frame(width: 350).frame(maxHeight: limit))
+            host.sizingOptions = [.preferredContentSize]
+            panel.contentViewController = host
+            panel.contentSize = host.view.fittingSize
+            panelHeightLimit = limit
+        }
         self.panel = panel
         NSApp.activate(ignoringOtherApps: true)
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -677,10 +683,9 @@ struct Panel: View {
     }
 
     func popoverDidClose(_ notification: Notification) {
-        panel?.contentViewController = nil
-        panel = nil
         updateCollectors()
     }
+
 }
 
 @main struct MacMonitorApp {
