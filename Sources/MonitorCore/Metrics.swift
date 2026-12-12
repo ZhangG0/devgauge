@@ -15,17 +15,26 @@ public struct NetworkResult: Codable, Sendable {
         public let reason: Reason
     }
 
+    public enum BandwidthQuality: String, Codable, Sendable {
+        case adequateSample, shortSample, variableSamples, elapsedTiming
+    }
+
     public let date: Date, downloadMbps: Double?, uploadMbps: Double?, idleMs: Double?
     public let source: Source?
     public let issues: [Issue]?
+    public let downloadQuality: BandwidthQuality?
+    public let uploadQuality: BandwidthQuality?
 
-    init(date: Date, downloadMbps: Double?, uploadMbps: Double?, idleMs: Double?, source: Source, issues: [Issue]? = nil) {
+    init(date: Date, downloadMbps: Double?, uploadMbps: Double?, idleMs: Double?, source: Source,
+         issues: [Issue]? = nil, downloadQuality: BandwidthQuality? = nil, uploadQuality: BandwidthQuality? = nil) {
         self.date = date
         self.downloadMbps = downloadMbps
         self.uploadMbps = uploadMbps
         self.idleMs = idleMs
         self.source = source
         self.issues = issues
+        self.downloadQuality = downloadQuality
+        self.uploadQuality = uploadQuality
     }
     public init(data: Data, date: Date = Date()) throws {
         let v = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
@@ -37,6 +46,8 @@ public struct NetworkResult: Codable, Sendable {
         self.date = date
         source = .apple
         issues = nil
+        downloadQuality = nil
+        uploadQuality = nil
         downloadMbps = number("dl_throughput").flatMap { $0 > 0 ? $0 / 1e6 : nil }
         uploadMbps = number("ul_throughput").flatMap { $0 > 0 ? $0 / 1e6 : nil }
         idleMs = number("base_rtt")

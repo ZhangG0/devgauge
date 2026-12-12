@@ -134,11 +134,18 @@ import MonitorCore
         let now = Date()
         let hardwareIsCurrent = sampledAt.map { now.timeIntervalSince($0) < Double(max(10, backgroundInterval * 3)) } == true
         let usage = currentUsage
+        let state: DeviceSnapshot.CodexCollection
+        if !usageImportEnabled { state = .paused }
+        else if usageError { state = .unavailable }
+        else if let usage {
+            state = usage.conflicts > 0 || (usage.unreadableRollouts ?? 0) > 0 ? .partial : .ready
+        } else { state = .waiting }
         let safeName = name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
         return DeviceSnapshot(id: id, date: now, usage: usage, hardware: hardwareIsCurrent ? hardware : nil, traffic: traffic,
                               name: String(String.UnicodeScalarView(safeName)).trimmingCharacters(in: .whitespacesAndNewlines),
                               deviceType: type, month: usage.map { $0.daily.reduce(0, +) },
-                              availableDiskBytes: diskFree, sampledAt: hardwareIsCurrent ? sampledAt : nil, collecting: collecting)
+                              availableDiskBytes: diskFree, sampledAt: hardwareIsCurrent ? sampledAt : nil,
+                              collecting: collecting, codexCollection: state)
     }
 
     func restoreBenchmarks() {

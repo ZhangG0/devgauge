@@ -37,7 +37,10 @@ public protocol QuotaProvider: Sendable {
 }
 
 /// One small, replaceable snapshot per installation. Never export the ledger or account.
-public struct DeviceSnapshot: Codable, Identifiable, Sendable {
+public struct DeviceSnapshot: Codable, Identifiable, Equatable, Sendable {
+    public enum CodexCollection: String, Codable, Sendable {
+        case ready, waiting, paused, partial, unavailable
+    }
     public let id: UUID
     public let date: Date
     public let today: Int64?
@@ -53,6 +56,7 @@ public struct DeviceSnapshot: Codable, Identifiable, Sendable {
     public let availableDiskBytes: Int64?
     public let sampledAt: Date?
     public let collecting: Bool?
+    public let codexCollection: CodexCollection?
 
     public var displayName: String {
         let cleaned = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -63,7 +67,8 @@ public struct DeviceSnapshot: Codable, Identifiable, Sendable {
 
     public init(id: UUID, date: Date = Date(), usage: UsageSummary?, hardware: Hardware?, traffic: Traffic?,
                 name: String? = nil, deviceType: String? = nil, month: Int64? = nil,
-                availableDiskBytes: Int64? = nil, sampledAt: Date? = nil, collecting: Bool? = nil) {
+                availableDiskBytes: Int64? = nil, sampledAt: Date? = nil, collecting: Bool? = nil,
+                codexCollection: CodexCollection? = nil) {
         self.id = id
         self.date = date
         self.name = name.map { String($0.prefix(48)) }
@@ -72,6 +77,7 @@ public struct DeviceSnapshot: Codable, Identifiable, Sendable {
         self.availableDiskBytes = availableDiskBytes
         self.sampledAt = sampledAt
         self.collecting = collecting
+        self.codexCollection = codexCollection
         today = usage?.today.total
         week = usage?.week.total
         cpu = hardware?.cpu_active_ratio

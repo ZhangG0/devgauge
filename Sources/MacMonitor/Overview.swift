@@ -3,7 +3,7 @@ import SwiftUI
 import MonitorCore
 
 @MainActor final class DeviceGroup: ObservableObject {
-    @Published private(set) var devices: [DeviceSnapshot] = []
+    @Published private(set) var devices: [DevicePeer] = []
     @Published private(set) var folder: URL?
     @Published private(set) var error = false
     @Published var name: String {
@@ -53,7 +53,7 @@ import MonitorCore
         } else {
             defaults.removeObject(forKey: "sharedFolder")
         }
-        if removeLocalSnapshot, let previousFolder {
+        if let previousFolder {
             let deviceID = id
             let preceding = pending
             let configuredRevision = revision
@@ -61,7 +61,12 @@ import MonitorCore
                 await preceding?.value
                 do {
                     try await Task.detached(priority: .utility) {
-                        try DeviceSnapshot.removeSnapshot(of: deviceID, in: previousFolder)
+                        // Purge the local cache before switching or stopping sharing.
+                        let cleared = Result { try DevicePeerCache.clear(at: Self.cacheFile()) }
+                        if removeLocalSnapshot {
+                            try DeviceSnapshot.removeSnapshot(of: deviceID, in: previousFolder)
+                        }
+                        try cleared.get()
                     }.value
                 } catch {
                     guard self?.revision == configuredRevision else { return }
@@ -104,18 +109,29 @@ import MonitorCore
         let operation = Task { [weak self] in
             await preceding?.value
             guard self?.revision == revision else { return }
-            do {
-                let results = try await Task.detached(priority: .utility) { try prepared.exchange(in: folder) }.value
-                guard self?.revision == revision else { return }
-                self?.devices = results
-                self?.error = false
-            } catch {
-                guard self?.revision == revision else { return }
-                self?.error = true
-            }
+            let result = await Task.detached(priority: .utility) {
+                Self.synchronize(prepared, in: folder)
+            }.value
+            guard self?.revision == revision else { return }
+            self?.devices = result.rows
+            self?.error = result.failed
         }
         pending = operation
         await operation.value
+    }
+
+    private nonisolated static func cacheFile() throws -> URL {
+        try LocalStore.directory().appendingPathComponent("device-peer-cache.json")
+    }
+
+    private nonisolated static func synchronize(_ local: DeviceSnapshot, in folder: URL) -> (rows: [DevicePeer], failed: Bool) {
+        let path = try? cacheFile()
+        var cache = path.flatMap { try? DevicePeerCache.load(for: folder, at: $0) } ?? DevicePeerCache(folder: folder)
+        let previous = cache
+        let result = try? local.exchange(in: folder)
+        let peers = cache.reconcile(result, ownID: local.id)
+        if let path, cache != previous { try? LocalStore.save(cache, to: path) }
+        return (peers, result == nil)
     }
 
     func remove(_ device: UUID) async {
@@ -128,6 +144,11 @@ import MonitorCore
             do {
                 try await Task.detached(priority: .utility) {
                     try DeviceSnapshot.removeSnapshot(of: device, in: folder)
+                    let path = try Self.cacheFile()
+                    var cache = try DevicePeerCache.load(for: folder, at: path)
+                    let previous = cache
+                    cache.remove(device)
+                    if cache != previous { try LocalStore.save(cache, to: path) }
                 }.value
                 guard self?.revision == revision else { return }
                 self?.devices.removeAll { $0.id == device }
@@ -158,7 +179,7 @@ import MonitorCore
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
         panel.prompt = String(localized: "Enable Sharing")
-        panel.message = String(localized: "Choose a private folder shared by your Macs. People with access can see the device alias, hardware readings and Token totals.")
+        panel.message = String(localized: "Choose a private folder shared by your Macs. People with access can see the device alias, hardware readings, Codex collection status and Token totals.")
         let selected: (NSApplication.ModalResponse) -> Void = { [weak self, weak model, weak panel] response in
             if response == .OK, let url = panel?.url, let model { self?.configure(url, model: model) }
         }
@@ -243,8 +264,9 @@ struct DevicesView: View {
         showConfirmation = true
     }
 
-    private func deviceRow(_ device: DeviceSnapshot, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func deviceRow(_ peer: DevicePeer, now: Date) -> some View {
+        let device = peer.snapshot
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Label(device.displayName, systemImage: device.deviceType == "MacBook" ? "laptopcomputer" : "desktopcomputer")
                     .font(.headline)
@@ -264,14 +286,27 @@ struct DevicesView: View {
                 Text(String(device.id.uuidString.prefix(8))).monospaced()
                 if let type = device.deviceType { Text(type) }
                 switch device.status(at: now) {
-                case .current: Label("Online", systemImage: "checkmark.circle")
+                case .current:
+                    if peer.lastKnown { Label("Last known", systemImage: "clock") }
+                    else { Label("Online", systemImage: "checkmark.circle") }
                 case .stale: Label("Stale", systemImage: "clock")
                 case .offline: Label("Offline", systemImage: "minus.circle")
                 }
+                if peer.lastKnown && device.status(at: now) != .current {
+                    Text("Last known")
+                }
                 Text(device.date, style: .relative)
             }.font(.caption).foregroundStyle(.secondary)
-            Text("Token · Today \(token(device.today)) · 7 days \(token(device.week)) · 30 days \(token(device.month))")
-                .monospacedDigit()
+            if let state = device.codexCollection {
+                Text(collectionLabel(state)).font(.caption).foregroundStyle(.secondary)
+            }
+            if Ledger.day(device.date) == Ledger.day(now) {
+                Text("Token · Today \(token(device.today)) · 7 days \(token(device.week)) · 30 days \(token(device.month))")
+                    .monospacedDigit()
+            } else {
+                Text("Token at last snapshot · 1 day \(token(device.today)) · 7 days \(token(device.week)) · 30 days \(token(device.month))")
+                    .monospacedDigit()
+            }
             if device.hasHardware {
                 Text("CPU \(percent(device.cpu)) · GPU \(percent(device.gpu)) · RAM \(device.ramGiB?.formatted(.number.precision(.fractionLength(1))) ?? "—") GiB")
                     .monospacedDigit()
@@ -288,6 +323,16 @@ struct DevicesView: View {
                 Text(device.collecting == true ? "Waiting for hardware" : "Hardware collection paused")
                     .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private func collectionLabel(_ state: DeviceSnapshot.CodexCollection) -> LocalizedStringKey {
+        switch state {
+        case .ready: "Codex collection available"
+        case .waiting: "Waiting for Codex usage"
+        case .paused: "Codex import paused"
+        case .partial: "Codex usage partially available"
+        case .unavailable: "Codex collection unavailable"
         }
     }
 

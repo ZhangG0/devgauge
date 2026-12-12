@@ -39,15 +39,16 @@ final class CollectorTests: XCTestCase {
             if size == 0 {
                 latencyAttempts += 1
                 if latencyAttempts == 2 { throw URLError(.timedOut) }
-                return Double(latencyAttempts) / 1000
+                let elapsed = Double(latencyAttempts) / 1000
+                return .init(bytes: size, elapsed: elapsed, transfer: elapsed, acknowledged: nil)
             }
             downloadAttempts.append(size)
-            if size == 16_000_000 { throw URLError(.badServerResponse) }
-            return 0.5
+            if size == 8_000_000 { throw URLError(.badServerResponse) }
+            return .init(bytes: size, elapsed: 0.5, transfer: 0.5, acknowledged: nil)
         }
 
         XCTAssertEqual(latencyAttempts, 5)
-        XCTAssertEqual(downloadAttempts, [250_000, 1_000_000, 4_000_000, 16_000_000])
+        XCTAssertEqual(downloadAttempts, [250_000, 1_000_000, 4_000_000, 8_000_000])
         XCTAssertEqual(try XCTUnwrap(result.idleMs), 4, accuracy: 0.001)
         XCTAssertEqual(result.downloadMbps, 64)
         XCTAssertNil(result.uploadMbps)
@@ -90,6 +91,8 @@ final class CollectorTests: XCTestCase {
         let result = try JSONDecoder().decode(NetworkResult.self, from: Data(#"{"date":0,"idleMs":10}"#.utf8))
         XCTAssertEqual(result.idleMs, 10)
         XCTAssertNil(result.issues)
+        XCTAssertNil(result.downloadQuality)
+        XCTAssertNil(result.uploadQuality)
     }
 
     func testCancellingWorkerStopsItsPrivateProcessGroup() async throws {

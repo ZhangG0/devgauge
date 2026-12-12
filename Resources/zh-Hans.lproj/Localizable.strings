@@ -186,3 +186,14 @@
 "Remove Snapshot…" = "移除快照…";
 "Remove Snapshot" = "移除快照";
 "This removes the device’s snapshot from the shared folder. If the device is still sharing, it can publish a new snapshot." = "这会从共享目录移除设备快照。如果设备仍在共享，它可以发布新的快照。";
+"Last known" = "最后已知";
+"Token at last snapshot · 1 day %@ · 7 days %@ · 30 days %@" = "截至上次快照的 Token · 当日 %@ · 7 天 %@ · 30 天 %@";
+"Codex collection available" = "Codex 用量采集可用";
+"Waiting for Codex usage" = "正在等待 Codex 用量";
+"Codex import paused" = "Codex 用量导入已暂停";
+"Codex usage partially available" = "Codex 用量部分可用";
+"Codex collection unavailable" = "Codex 用量采集不可用";
+"Choose a private folder shared by your Macs. People with access can see the device alias, hardware readings, Codex collection status and Token totals." = "请选择各台 Mac 共用的私人目录。拥有目录权限的人可以看到设备别名、硬件读数、Codex 采集状态和 Token 总量。";
+"Short sample · approximate" = "采样偏短 · 估算值";
+"Variable samples · approximate" = "样本波动 · 估算值";
+"Includes request overhead · approximate" = "包含请求开销 · 估算值";

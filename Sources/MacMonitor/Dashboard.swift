@@ -152,8 +152,8 @@ struct NetworkDetail: View {
                         .disabled(model.codexRunning)
                 }
             }
-            LabeledContent("Download", value: metric(model.network?.downloadMbps, unit: "Mbps"))
-            LabeledContent("Upload", value: metric(model.network?.uploadMbps, unit: "Mbps"))
+            bandwidth("Download", value: model.network?.downloadMbps, quality: model.network?.downloadQuality)
+            bandwidth("Upload", value: model.network?.uploadMbps, quality: model.network?.uploadQuality)
             LabeledContent("Idle HTTPS latency", value: metric(model.network?.idleMs, unit: "ms"))
             if let date = model.network?.date {
                 Text("Last test \(date, format: .dateTime.month().day().hour().minute())")
@@ -175,6 +175,27 @@ struct NetworkDetail: View {
             }
             Text("The manual test exchanges up to about 22 MB in each direction with Cloudflare. A single connection estimates bandwidth to that endpoint.")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func bandwidth(_ title: LocalizedStringKey, value: Double?,
+                           quality: NetworkResult.BandwidthQuality?) -> some View {
+        LabeledContent {
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(metric(value, unit: "Mbps"))
+                if let note = bandwidthNote(quality) {
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        } label: { Text(title) }
+    }
+
+    private func bandwidthNote(_ quality: NetworkResult.BandwidthQuality?) -> LocalizedStringKey? {
+        switch quality {
+        case .shortSample: "Short sample · approximate"
+        case .variableSamples: "Variable samples · approximate"
+        case .elapsedTiming: "Includes request overhead · approximate"
+        case .adequateSample, nil: nil
         }
     }
 
