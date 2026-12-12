@@ -57,7 +57,7 @@ public enum ProcessRunner {
     }
 }
 
-private final class ProcessCancellation: @unchecked Sendable {
+final class ProcessCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
     private var cancelled = false

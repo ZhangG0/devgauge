@@ -16,6 +16,12 @@ import MonitorCore
     @Published var codex: CodexResult?
     @Published var codexRunning = false
     @Published var codexError: String?
+    @Published private(set) var codexSignedIn = false
+    @Published private(set) var codexChecking = false
+    @Published private(set) var codexSigningIn = false
+    @Published private(set) var codexDeviceCode: CodexDeviceCode?
+    @Published private(set) var codexLoginError: String?
+    private var codexLogin: Task<Void, Never>?
     private var codexHistory: [CodexResult] = []
     @Published var usage: UsageSummary?
     @Published var usageBusy = false
@@ -93,8 +99,56 @@ import MonitorCore
         }
     }
 
+    func refreshCodexAccount() async {
+        guard !codexChecking, !codexSigningIn, !codexRunning else { return }
+        codexChecking = true
+        defer { codexChecking = false }
+        do {
+            codexSignedIn = try await Task.detached(priority: .utility) { try CodexBenchmark.isSignedIn() }.value
+        } catch {
+            codexSignedIn = false
+            codexLoginError = codexLoginMessage(error)
+        }
+    }
+
+    func signInToCodex() {
+        guard codexLogin == nil, !codexChecking, !codexRunning else { return }
+        codexSigningIn = true
+        codexLoginError = nil
+        codexError = nil
+        codexLogin = Task { [weak self] in
+            defer {
+                self?.codexLogin = nil
+                self?.codexDeviceCode = nil
+                self?.codexSigningIn = false
+            }
+            do {
+                try await CodexBenchmark.signIn { [weak self] code in
+                    guard !Task.isCancelled else { return }
+                    self?.codexDeviceCode = code
+                }
+                self?.codexSignedIn = true
+            } catch {
+                if !Task.isCancelled { self?.codexLoginError = self?.codexLoginMessage(error) }
+            }
+        }
+    }
+
+    func cancelCodexLogin() {
+        codexLogin?.cancel()
+        codexDeviceCode = nil
+    }
+
+    private func codexLoginMessage(_ error: Error) -> String {
+        switch error {
+        case CodexBenchmarkError.cliUnavailable: return "请安装 ChatGPT 桌面版，然后重新打开面板。"
+        case CodexBenchmarkError.unsafeConfiguration: return "登录配置未通过隔离检查。"
+        default: return "登录未完成。请检查网络和 ChatGPT 的设备授权设置，再试一次。"
+        }
+    }
+
     func benchmarkCodex() async {
-        guard !codexRunning, !networkRunning else { return }
+        guard codexSignedIn, !codexRunning, !networkRunning, !codexSigningIn else { return }
         codexRunning = true
         codexError = nil
         defer { codexRunning = false }
@@ -108,7 +162,8 @@ import MonitorCore
         } catch CodexBenchmarkError.cliUnavailable {
             codexError = "未找到 Codex CLI"
         } catch CodexBenchmarkError.subscriptionRequired {
-            codexError = "请先为 Mac Monitor 授权 ChatGPT 订阅"
+            codexSignedIn = false
+            codexError = "订阅授权已失效，请重新登录。"
         } catch CodexBenchmarkError.unsafeConfiguration {
             codexError = "测速配置未通过隔离检查"
         } catch {
@@ -165,7 +220,33 @@ struct Panel: View {
                 Text("部分测速未完成").font(.caption).foregroundStyle(.orange)
             }
             Divider()
-            HStack { Text("Codex").font(.headline); Spacer(); Button(model.codexRunning ? "测速中…" : "测速") { Task { await model.benchmarkCodex() } }.disabled(model.codexRunning || model.networkRunning) }
+            HStack {
+                Text("Codex").font(.headline)
+                Spacer()
+                if model.codexSignedIn {
+                    Text("已登录").font(.caption).foregroundStyle(.secondary)
+                    Button(model.codexRunning ? "测速中…" : "测速") { Task { await model.benchmarkCodex() } }
+                        .disabled(model.codexRunning || model.networkRunning)
+                } else if model.codexSigningIn {
+                    Button("取消登录") { model.cancelCodexLogin() }
+                } else {
+                    Button(model.codexChecking ? "正在检查…" : "登录 ChatGPT") { model.signInToCodex() }
+                        .disabled(model.codexChecking)
+                }
+            }
+            if let code = model.codexDeviceCode {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("在 OpenAI 页面输入设备码，完成后返回。").font(.caption)
+                    HStack {
+                        Text(code.userCode).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                        Spacer()
+                        Link("打开授权页面", destination: code.verificationURL)
+                    }
+                }
+            } else if model.codexSigningIn {
+                Text("正在获取设备码…").font(.caption).foregroundStyle(.secondary)
+            }
+            if let error = model.codexLoginError { Text(error).font(.caption).foregroundStyle(.orange) }
             HStack {
                 value("生成速度", number(model.codex?.tokensPerSecond, " Token/s", digits: 1))
                 value("首 Token 延迟", number(model.codex?.firstVisibleTokenMilliseconds, " ms"), trailing: true)
@@ -235,6 +316,7 @@ struct Panel: View {
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         model.restoreBenchmarks()
         Task { await model.refreshUsage() }
+        Task { await model.refreshCodexAccount() }
         sampling = Task {
             while !Task.isCancelled {
                 await model.refreshHardware()

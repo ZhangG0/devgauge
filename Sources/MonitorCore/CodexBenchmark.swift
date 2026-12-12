@@ -12,6 +12,11 @@ public enum CodexBenchmarkError: Error {
     case cliUnavailable, subscriptionRequired, unsafeConfiguration, incomplete
 }
 
+public struct CodexDeviceCode: Sendable {
+    public let verificationURL: URL
+    public let userCode: String
+}
+
 /// The CLI owns its dedicated profile and Keychain authorization. Only local stdio is used.
 public enum CodexBenchmark {
     private static let executables = [
@@ -20,7 +25,60 @@ public enum CodexBenchmark {
         "/usr/local/bin/codex"
     ]
 
-    public static func run() throws -> CodexResult {
+    public static func isSignedIn() throws -> Bool {
+        try withServer(timeout: 12) { Self.isChatGPTAccount(try $0.call("account/read", id: 3, params: ["refreshToken": false])) }
+    }
+
+    public static func signIn(onCode: @escaping @MainActor @Sendable (CodexDeviceCode) -> Void) async throws {
+        let cancellation = ProcessCancellation()
+        let events = AsyncThrowingStream<CodexDeviceCode, Error> { continuation in
+            continuation.onTermination = { _ in cancellation.cancel() }
+            Task.detached(priority: .utility) {
+                do {
+                    try withServer(timeout: 930, cancellation: cancellation) { rpc in
+                        let account = try rpc.call("account/read", id: 3, params: ["refreshToken": false])
+                        if Self.isChatGPTAccount(account) { return }
+                        let login = try rpc.call("account/login/start", id: 4, params: ["type": "chatgptDeviceCode"])
+                        let expectedURL = "https://auth.openai.com/codex/device"
+                        guard login["type"] as? String == "chatgptDeviceCode",
+                              let id = login["loginId"] as? String,
+                              login["verificationUrl"] as? String == expectedURL,
+                              let url = URL(string: expectedURL),
+                              let code = login["userCode"] as? String,
+                              code.range(of: "^[A-Z0-9-]{5,20}$", options: .regularExpression) != nil else {
+                            throw CodexBenchmarkError.incomplete
+                        }
+                        continuation.yield(CodexDeviceCode(verificationURL: url, userCode: code))
+                        while let message = try rpc.next() {
+                            if message["id"] != nil, message["method"] != nil { throw CodexBenchmarkError.unsafeConfiguration }
+                            guard message["method"] as? String == "account/login/completed",
+                                  let params = message["params"] as? Object,
+                                  params["loginId"] as? String == id else { continue }
+                            guard params["success"] as? Bool == true,
+                                  Self.isChatGPTAccount(try rpc.call("account/read", id: 5, params: ["refreshToken": false])) else {
+                                throw CodexBenchmarkError.subscriptionRequired
+                            }
+                            return
+                        }
+                        throw CodexBenchmarkError.incomplete
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+        }
+        for try await code in events { await onCode(code) }
+        try Task.checkCancellation()
+    }
+
+    private static func isChatGPTAccount(_ result: Object) -> Bool {
+        (result["account"] as? Object)?["type"] as? String == "chatgpt"
+            && result["requiresOpenaiAuth"] as? Bool == true
+    }
+
+    private static func withServer<T>(timeout: Double, cancellation: ProcessCancellation? = nil,
+                                      _ operation: (RPC) throws -> T) throws -> T {
         guard let executable = executables.first(where: FileManager.default.isExecutableFile(atPath:)) else {
             throw CodexBenchmarkError.cliUnavailable
         }
@@ -63,15 +121,16 @@ public enum CodexBenchmark {
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
 
-        try process.run()
-        let timeout = ProcessRunner.watchdog(process, after: 65)
+        if let cancellation { try cancellation.start(process) }
+        else { try process.run() }
+        let watchdog = ProcessRunner.watchdog(process, after: timeout)
         defer {
-            timeout.cancel()
+            watchdog.cancel()
             ProcessRunner.stop(process)
             process.waitUntilExit()
         }
 
-        let rpc = RPC(input: input.fileHandleForWriting, output: output.fileHandleForReading)
+        let rpc = RPC(input: input.fileHandleForWriting, output: output.fileHandleForReading, cwd: cwd)
         _ = try rpc.call("initialize", id: 1, params: ["clientInfo": ["name": "mac_monitor", "version": "0.1.0"]])
         try rpc.send("initialized")
         let configResult = try rpc.call("config/read", id: 2, params: ["includeLayers": false, "cwd": cwd.path])
@@ -84,13 +143,18 @@ public enum CodexBenchmark {
               (config["mcp_servers"] as? [String: Object] ?? [:]).values.allSatisfy({ $0["enabled"] as? Bool == false }) else {
             throw CodexBenchmarkError.unsafeConfiguration
         }
-        let accountResult = try rpc.call("account/read", id: 3, params: ["refreshToken": false])
-        guard (accountResult["account"] as? Object)?["type"] as? String == "chatgpt",
-              accountResult["requiresOpenaiAuth"] as? Bool == true else {
-            throw CodexBenchmarkError.subscriptionRequired
-        }
+        return try operation(rpc)
+    }
+
+    public static func run() throws -> CodexResult {
+        try withServer(timeout: 65, runBenchmark)
+    }
+
+    private static func runBenchmark(_ rpc: RPC) throws -> CodexResult {
+        let account = try rpc.call("account/read", id: 3, params: ["refreshToken": false])
+        guard isChatGPTAccount(account) else { throw CodexBenchmarkError.subscriptionRequired }
         let start = try rpc.call("thread/start", id: 4, params: [
-            "modelProvider": "openai", "cwd": cwd.path, "ephemeral": true,
+            "modelProvider": "openai", "cwd": rpc.cwd.path, "ephemeral": true,
             "approvalPolicy": "never", "sandbox": "read-only",
             "baseInstructions": "Return only the requested synthetic test text. Do not use tools.",
             "developerInstructions": "Return plain text."
@@ -151,11 +215,13 @@ public enum CodexBenchmark {
 private typealias Object = [String: Any]
 
 private final class RPC {
+    let cwd: URL
     private let input: FileHandle
     private let output: FileHandle
     private var pending = Data()
 
-    init(input: FileHandle, output: FileHandle) {
+    init(input: FileHandle, output: FileHandle, cwd: URL) {
+        self.cwd = cwd
         self.input = input
         self.output = output
     }
