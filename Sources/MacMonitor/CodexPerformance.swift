@@ -4,9 +4,40 @@ import Charts
 import MonitorCore
 
 struct CodexPerformance: View {
+    private enum Metric: CaseIterable {
+        case firstVisible, outputRate, duration
+
+        var title: LocalizedStringKey {
+            switch self {
+            case .firstVisible: "First visible Token"
+            case .outputRate: "Visible output rate"
+            case .duration: "End-to-end time"
+            }
+        }
+
+        var unit: String {
+            switch self {
+            case .firstVisible: "ms"
+            case .outputRate: "Token/s"
+            case .duration: "s"
+            }
+        }
+
+        func value(in result: CodexResult) -> Double? {
+            let value: Double?
+            switch self {
+            case .firstVisible: value = result.firstVisibleTokenMilliseconds
+            case .outputRate: value = result.tokensPerSecond
+            case .duration: value = result.durationSeconds
+            }
+            guard let value, value.isFinite, value >= 0 else { return nil }
+            return value
+        }
+    }
     @ObservedObject var model: Model
     @State private var copiedDeviceCode = false
     @State private var showTest = false
+    @State private var metric = Metric.firstVisible
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -54,18 +85,29 @@ struct CodexPerformance: View {
             if let error = model.codexError { Text(error).font(.caption).foregroundStyle(.orange) }
 
 
-            if !model.codexHistory.isEmpty {
+            let measured = model.codexHistory.count
+            let total = measured + model.failedCodexAttempts.count
+            if total > 0 {
                 Divider()
-                let firstToken = model.codexHistory.map(\.firstVisibleTokenMilliseconds).sorted()
-                let total = model.codexHistory.count + model.failedCodexAttempts.count
                 LabeledContent("Samples", value: total.formatted())
-                LabeledContent("Measured success rate", value: (Double(model.codexHistory.count) / Double(total)).formatted(.percent))
-                LabeledContent("First Token · P50 / P95", value: "\(percentile(firstToken, 0.50)) / \(percentile(firstToken, 0.95)) ms")
-                Chart(model.codexHistory, id: \.date) { result in
-                    PointMark(x: .value("Date", result.date), y: .value("First visible Token (ms)", result.firstVisibleTokenMilliseconds))
+                LabeledContent("Measured success rate", value: (Double(measured) / Double(total)).formatted(.percent))
+            }
+            if measured > 0 {
+                Picker("Performance metric", selection: $metric) {
+                    ForEach(Metric.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
-                .chartYAxisLabel("First visible Token (ms)")
-                .frame(height: 155)
+                let samples = model.codexHistory.compactMap { metric.value(in: $0) }.sorted()
+                if !samples.isEmpty {
+                    LabeledContent("P50 / P95", value: "\(percentile(samples, 0.50)) / \(percentile(samples, 0.95)) \(metric.unit)")
+                    Chart(model.codexHistory, id: \.date) { result in
+                        if let value = metric.value(in: result) {
+                            PointMark(x: .value("Date", result.date), y: .value("Measurement", value))
+                                .accessibilityValue("\(number(value, digits: 1)) \(metric.unit)")
+                        }
+                    }
+                    .chartYAxisLabel(metric.unit)
+                    .frame(height: 155)
+                }
                 Text("These are manual test samples from the past seven days. Compare similar models and use the Network page to inspect connection conditions.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -73,6 +115,8 @@ struct CodexPerformance: View {
                 Divider()
                 QuotaView(model: model)
             }
+            Divider()
+            CopilotQuotaView()
         }
         .monospacedDigit()
         .confirmationDialog("Run a Codex performance test?", isPresented: $showTest) {

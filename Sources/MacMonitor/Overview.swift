@@ -23,7 +23,15 @@ import MonitorCore
         let defaults = UserDefaults.standard
         id = defaults.string(forKey: "deviceID").flatMap(UUID.init(uuidString:)) ?? UUID()
         defaults.set(id.uuidString, forKey: "deviceID")
-        folder = defaults.url(forKey: "sharedFolder")
+        var stale = false
+        let bookmarkedFolder = defaults.data(forKey: "sharedFolderBookmark").flatMap {
+            try? URL(resolvingBookmarkData: $0, options: [.withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale)
+        }
+        folder = bookmarkedFolder ?? defaults.url(forKey: "sharedFolder")
+        if stale, let bookmarkedFolder, let updated = try? bookmarkedFolder.bookmarkData() {
+            defaults.set(updated, forKey: "sharedFolderBookmark")
+            defaults.set(bookmarkedFolder, forKey: "sharedFolder")
+        }
         name = defaults.string(forKey: "deviceName") ?? ""
         deviceType = defaults.string(forKey: "deviceType") ?? "Mac"
         hidden = Set((defaults.stringArray(forKey: "hiddenDevices") ?? []).compactMap(UUID.init(uuidString:)))
@@ -35,8 +43,16 @@ import MonitorCore
         devices = []
         error = false
         folder = url
-        if let url { UserDefaults.standard.set(url, forKey: "sharedFolder") }
-        else { UserDefaults.standard.removeObject(forKey: "sharedFolder") }
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "sharedFolderBookmark")
+        if let url {
+            defaults.set(url, forKey: "sharedFolder")
+            if let bookmark = try? url.bookmarkData() {
+                defaults.set(bookmark, forKey: "sharedFolderBookmark")
+            }
+        } else {
+            defaults.removeObject(forKey: "sharedFolder")
+        }
         if removeLocalSnapshot, let previousFolder {
             let deviceID = id
             let preceding = pending
@@ -120,8 +136,13 @@ import MonitorCore
         panel.allowsMultipleSelection = false
         panel.prompt = String(localized: "Enable Sharing")
         panel.message = String(localized: "Choose a private folder shared by your Macs. People with access can see the device alias, hardware readings and Token totals.")
-        panel.begin { [weak self, weak model] response in
-            if response == .OK, let url = panel.url, let model { self?.configure(url, model: model) }
+        let selected: (NSApplication.ModalResponse) -> Void = { [weak self, weak model, weak panel] response in
+            if response == .OK, let url = panel?.url, let model { self?.configure(url, model: model) }
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: selected)
+        } else {
+            panel.begin(completionHandler: selected)
         }
     }
 }
@@ -226,14 +247,6 @@ struct DevicesView: View {
 struct QuotaView: View {
     @ObservedObject var model: Model
 
-    private func duration(_ minutes: Int?) -> String {
-        guard let minutes else { return String(localized: "Window") }
-        let formatter = DateComponentsFormatter()
-        formatter.allowedUnits = [.day, .hour, .minute]
-        formatter.unitsStyle = .short
-        return formatter.string(from: Double(minutes) * 60) ?? String(localized: "Window")
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -246,11 +259,31 @@ struct QuotaView: View {
                 Label("Could not refresh limits. Check sign-in and retry.", systemImage: "exclamationmark.circle")
                     .foregroundStyle(.secondary)
             }
-            if let overview = model.quota {
-                if let plan = overview.plan { Text("Plan: \(plan)") }
-                Text("Last checked \(overview.fetchedAt, format: .dateTime.month().day().hour().minute())")
-                    .foregroundStyle(.secondary)
-                ForEach(overview.buckets) { bucket in
+            if let overview = model.quota { SubscriptionQuotaRows(overview: overview) }
+        }
+    }
+}
+
+struct SubscriptionQuotaRows: View {
+    let overview: SubscriptionQuota
+
+    private func duration(_ minutes: Int?) -> String {
+        guard let minutes else { return String(localized: "Window") }
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.day, .hour, .minute]
+        formatter.unitsStyle = .short
+        return formatter.string(from: Double(minutes) * 60) ?? String(localized: "Window")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let plan = overview.plan { Text("Plan: \(plan)") }
+            Text("Last checked \(overview.fetchedAt, format: .dateTime.month().day().hour().minute())")
+                .foregroundStyle(.secondary)
+            ForEach(overview.buckets) { bucket in
+                if bucket.windows.isEmpty {
+                    LabeledContent(bucket.label ?? bucket.id) { Text("Unlimited") }
+                } else {
                     Text(bucket.label ?? bucket.id).fontWeight(.medium)
                     ForEach(bucket.windows) { window in
                         LabeledContent {

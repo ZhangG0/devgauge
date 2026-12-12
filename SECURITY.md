@@ -11,6 +11,7 @@ To report a vulnerability, use the repository's private reporting option when av
 
 ## Manual connections
 
+- Optional Copilot quota checks run the user-selected Node.js, official SDK and CLI as trusted local dependencies only on manual request. The CLI manages existing authentication. Mac Monitor and its adapter do not open credentials or start a session. Only quota bucket names, numerical limits and reset timestamps are returned; the adapter does not persist account data or enable telemetry.
 - The manual network test uses Cloudflare HTTPS endpoints and ephemeral requests with normal TLS validation. Redirects and cookies are disabled. Uploads use generated random bytes. Cloudflare receives the usual connection metadata such as the source IP.
 - The Codex reader and benchmark use the official App Server over standard input and output. The separate Mac Monitor profile uses the Keychain via Codex, with authorization through the official device flow. Mac Monitor handles a temporary device code and selects account type, plan and quota fields from server responses. Codex manages the Keychain and authentication tokens. Account names and emails are not retained by Mac Monitor.
 - The subprocess uses a restricted launch environment, a private working directory, a fixed OpenAI origin and standard TLS. It can use an applicable system HTTP CONNECT proxy without forwarding proxy credentials. The manual quota request opens no model turn.

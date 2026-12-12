@@ -92,6 +92,46 @@ final class CollectorTests: XCTestCase {
         XCTAssertNil(result.issues)
     }
 
+    func testCancellingWorkerStopsItsPrivateProcessGroup() async throws {
+        let pidFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: pidFile) }
+        let worker = Task {
+            try await ProcessRunner.runCancellable(
+                "/bin/sh", ["-c", #"/bin/sleep 30 & child=$!; echo "$$ $child" > "$1"; wait"#,
+                            "test", pidFile.path], timeout: 60
+            )
+        }
+        defer { worker.cancel() }
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        var pids: [Int32] = []
+        while pids.count != 2 && ContinuousClock.now < deadline {
+            pids = (try? String(contentsOf: pidFile, encoding: .utf8))?
+                .split(whereSeparator: \.isWhitespace).compactMap { Int32($0) } ?? []
+            if pids.count != 2 { try await Task.sleep(for: .milliseconds(20)) }
+        }
+
+        let workerPID = try XCTUnwrap(pids.first)
+        let descendantPID = try XCTUnwrap(pids.dropFirst().first)
+        XCTAssertEqual(getpgid(descendantPID), workerPID)
+        worker.cancel()
+        do {
+            _ = try await worker.value
+            XCTFail("Expected cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertEqual(kill(workerPID, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+
+        let reaped = ContinuousClock.now + .seconds(3)
+        while kill(descendantPID, 0) == 0 && ContinuousClock.now < reaped {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(kill(descendantPID, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+    }
+
     func testProcessOutputAndTimeout() throws {
         XCTAssertEqual(try ProcessRunner.run("/bin/echo", ["hello"], timeout: 2), Data("hello\n".utf8))
         let start = ContinuousClock.now

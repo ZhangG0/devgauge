@@ -14,10 +14,22 @@ public enum ProcessRunner {
     ]
 
     public static func run(_ executable: String, _ arguments: [String], timeout: Double) throws -> Data {
+        try run(executable, arguments, timeout: timeout, cancellation: nil)
+    }
+
+    public static func runCancellable(_ executable: String, _ arguments: [String], timeout: Double) async throws -> Data {
+        try await ProcessCancellation.perform { cancellation in
+            try run(executable, arguments, timeout: timeout, cancellation: cancellation)
+        }
+    }
+
+    private static func run(_ executable: String, _ arguments: [String], timeout: Double,
+                            cancellation: ProcessCancellation?) throws -> Data {
         guard timeout.isFinite, timeout > 0 else { throw CocoaError(.fileReadUnknown) }
         let output = Pipe()
         let process = command(executable, arguments, output: output)
-        try process.run()
+        if let cancellation { try cancellation.start(process) }
+        else { try process.run() }
         let deadline = ContinuousClock.now + .seconds(timeout)
         let timer = watchdog(process, after: timeout)
         defer {
@@ -83,11 +95,32 @@ public enum ProcessRunner {
     }
 
     static func stop(_ process: Process) {
-        if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        guard pid > 1 else { return }
+        // Foundation gives the spawned process a private group on macOS.
+        // Check the group identity before signalling any descendants.
+        if getpgid(pid) == pid { _ = kill(-pid, SIGKILL) }
+        else { _ = kill(pid, SIGKILL) }
     }
 }
 
 final class ProcessCancellation: @unchecked Sendable {
+    static func perform<T: Sendable>(
+        _ operation: @escaping @Sendable (ProcessCancellation) throws -> T
+    ) async throws -> T {
+        let cancellation = ProcessCancellation()
+        return try await withTaskCancellationHandler {
+            let result = await Task.detached(priority: .utility) {
+                Result { try operation(cancellation) }
+            }.value
+            try Task.checkCancellation()
+            return try result.get()
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
     private let lock = NSLock()
     private var process: Process?
     private var cancelled = false

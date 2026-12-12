@@ -37,6 +37,10 @@ Use the official Codex CLI in a standard Homebrew location or the CLI bundled wi
 
 The optional benchmark sends one fixed synthetic prompt in a temporary Codex session and may consume subscription quota. It measures first visible text delta, estimated visible output tokens per second and end-to-end turn duration. The reported output count excludes reasoning tokens when calculating streaming speed. Compare recent samples from the same model alongside the Network readings. Endpoint and model differences limit what these measurements can diagnose.
 
+### Optional GitHub Copilot limits
+
+In **AI Performance → GitHub Copilot → Configure**, choose Node.js, the installed official SDK package folder containing `package.json`, and your official Copilot CLI executable. **Refresh Limits** uses the SDK's read-only account quota method with the CLI's existing authorization. It starts a short-lived local SDK process, without installing software or starting a Copilot session. A configured Copilot quota is displayed separately from Codex. [GitHub Copilot SDK usage and billing](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing)
+
 ## Monitor more than one Mac
 
 1. In **Dashboard → Devices**, choose the same private, synced folder on each Mac, such as a dedicated iCloud Drive folder.
@@ -49,7 +53,7 @@ Usage stays grouped by device. A copied rollout can still appear on both source 
 
 ## Local usage and recovery
 
-The importer reads available records in the local Codex sessions and archive folders. It keeps daily counts and hashed import checkpoints. Input includes cached input and output includes reasoning, so total tokens equal input plus output. Cache hit rate is cached input divided by input. Observed completed and failed turns are the basis for the success rate.
+The importer reads available records in the local Codex sessions and archive folders. On macOS, a file-system event watcher skips quiet scans while a window or sharing is active. It rescans on changes, after the watcher restarts, at UTC midnight, and periodically as a fallback. It keeps daily counts and hashed import checkpoints. Input includes cached input and output includes reasoning, so total tokens equal input plus output. Cache hit rate is cached input divided by input. Observed completed and failed turns are the basis for the success rate.
 
 UTC analysis includes all imported history. The local-day view groups eligible new imports by the time zone recorded when that tracking began. Existing UTC-only aggregates lack per-event timestamps, so they remain available through UTC. The usage view also exposes refresh or import timing and data-quality warnings when available.
 

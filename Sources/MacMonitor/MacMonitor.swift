@@ -17,7 +17,7 @@ import MonitorCore
     @Published var traffic: Traffic?
     private var trafficSampler = TrafficSampler()
     @Published var disk: String = "—"
-    @Published var sampledAt: Date?
+    private var sampledAt: Date?
     @Published var collecting = false
     private var diskFree: Int64?
     private var diskCapacity: Int64?
@@ -44,6 +44,9 @@ import MonitorCore
     @Published private(set) var codexDeviceCode: CodexDeviceCode?
     @Published private(set) var codexLoginError: String?
     private var codexLogin: Task<Void, Never>?
+    private var codexAccountTask: Task<Bool, Error>?
+    private var codexBenchmarkTask: Task<CodexResult, Error>?
+    private var codexQuotaTask: Task<SubscriptionQuota, Error>?
     @Published private(set) var codexHistory: [CodexResult] = []
     @Published private(set) var failedCodexAttempts: [Date] = []
     @Published var usage: UsageSummary?
@@ -54,6 +57,12 @@ import MonitorCore
     private var historyExpiry: Task<Void, Never>?
     private let retention: TimeInterval = 7 * 86_400
     private var lastUsageRefresh: ContinuousClock.Instant?
+    private var lastUsageScan: ContinuousClock.Instant?
+    private var lastUsageAttempt: ContinuousClock.Instant?
+    private var rolloutWatch: RolloutWatch?
+    private var scannedRolloutState: RolloutWatch.Checkpoint?
+    private var usageImportTask: Task<UsageSummary, Error>?
+    private var usageActive = false
     @Published private(set) var usageUpdated: Date?
     @Published var usageImportEnabled = UserDefaults.standard.object(forKey: "usageImportEnabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(usageImportEnabled, forKey: "usageImportEnabled") }
@@ -91,13 +100,13 @@ import MonitorCore
                     guard !Task.isCancelled else { return }
                     hardware = sample
                     sampledAt = Date()
-                    hardwareError = false
+                    if hardwareError { hardwareError = false }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                hardware = nil
+                if hardware != nil { hardware = nil }
                 sampledAt = nil
-                hardwareError = true
+                if !hardwareError { hardwareError = true }
             }
             try? await Task.sleep(for: .seconds(5))
         }
@@ -187,10 +196,17 @@ import MonitorCore
         guard !quotaBusy, !codexRunning, !codexChecking, !codexSigningIn else { return }
         quotaBusy = true
         quotaError = false
-        defer { quotaBusy = false }
+        let job = Task { try await CodexQuota().readQuotaCancellable() }
+        codexQuotaTask = job
+        defer {
+            codexQuotaTask = nil
+            quotaBusy = false
+        }
         do {
-            quota = try await Task.detached(priority: .utility) { try CodexQuota().readQuota() }.value
+            quota = try await job.value
             codexSignedIn = true
+        } catch is CancellationError {
+            return
         } catch {
             quotaError = true
         }
@@ -216,9 +232,16 @@ import MonitorCore
     func refreshCodexAccount() async {
         guard !codexChecking, !codexSigningIn, !codexRunning, !quotaBusy else { return }
         codexChecking = true
-        defer { codexChecking = false }
+        let job = Task { try await CodexBenchmark.checkAccountCancellable() }
+        codexAccountTask = job
+        defer {
+            codexAccountTask = nil
+            codexChecking = false
+        }
         do {
-            codexSignedIn = try await Task.detached(priority: .utility) { try CodexBenchmark.isSignedIn() }.value
+            codexSignedIn = try await job.value
+        } catch is CancellationError {
+            return
         } catch {
             codexSignedIn = false
             codexLoginError = codexLoginMessage(error)
@@ -265,14 +288,21 @@ import MonitorCore
         guard codexSignedIn, !codexRunning, !networkRunning, !codexSigningIn, !quotaBusy else { return }
         codexRunning = true
         codexError = nil
-        defer { codexRunning = false }
+        let job = Task { try await CodexBenchmark.runCancellable() }
+        codexBenchmarkTask = job
+        defer {
+            codexBenchmarkTask = nil
+            codexRunning = false
+        }
         do {
-            let result = try await Task.detached(priority: .utility) { try CodexBenchmark.run() }.value
+            let result = try await job.value
             restoreCodex()
             codexHistory.append(result)
             codex = result
             scheduleExpiry()
             try LocalStore.save(codexHistory, to: LocalStore.directory().appendingPathComponent("codex-benchmarks.json"))
+        } catch is CancellationError {
+            return
         } catch CodexBenchmarkError.cliUnavailable {
             codexError = String(localized: "Codex CLI unavailable")
         } catch CodexBenchmarkError.subscriptionRequired {
@@ -290,6 +320,13 @@ import MonitorCore
         }
     }
 
+    func stopCodexWork() {
+        cancelCodexLogin()
+        codexAccountTask?.cancel()
+        codexBenchmarkTask?.cancel()
+        codexQuotaTask?.cancel()
+    }
+
     func clearUsage() async throws {
         guard !clearingUsage else { return }
         clearingUsage = true
@@ -304,24 +341,70 @@ import MonitorCore
         usageError = false
     }
 
+    func setUsageActive(_ active: Bool) {
+        guard usageActive != active else { return }
+        usageActive = active
+        if !active {
+            rolloutWatch = nil
+            scannedRolloutState = nil
+            lastUsageAttempt = nil
+            usageImportTask?.cancel()
+        }
+    }
+
     func refreshUsage() async {
-        guard usageImportEnabled, !clearingUsage else { return }
-        if let lastUsageRefresh, lastUsageRefresh.duration(to: .now) < .seconds(30) { return }
-        guard !usageBusy else { return }; usageBusy = true; usageError = false; defer { usageBusy = false }
-        let result = await Task.detached(priority: .utility) { () -> UsageSummary? in
-            guard let binary = Bundle.main.executableURL?.path,
-                  let data = try? ProcessRunner.run(binary, ["--import-usage"], timeout: 240) else { return nil }
-            return try? JSONDecoder().decode(UsageSummary.self, from: data)
-        }.value
-        if let result {
+        guard usageActive, usageImportEnabled, !clearingUsage, !usageBusy else { return }
+        let now = ContinuousClock.now
+        let day = Ledger.day(Date())
+        if let lastUsageAttempt, lastUsageAttempt.duration(to: now) < .seconds(20) { return }
+
+        if rolloutWatch?.checkpoint.rootChanged == true {
+            rolloutWatch = nil
+            scannedRolloutState = nil
+        }
+        if rolloutWatch == nil {
+            let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+            rolloutWatch = RolloutWatch(codexRoot: root)
+        }
+        let checkpoint = rolloutWatch?.checkpoint
+        if !usageError, let checkpoint, checkpoint == scannedRolloutState, usageDay == day,
+           let lastUsageScan, lastUsageScan.duration(to: now) < .seconds(300) {
+            // Confirm freshness for shared snapshots without moving the last actual scan timestamp.
+            lastUsageRefresh = now
+            return
+        }
+
+        guard let binary = Bundle.main.executableURL?.path else { usageError = true; return }
+        usageBusy = true
+        lastUsageAttempt = now
+        let job = Task {
+            let data = try await ProcessRunner.runCancellable(binary, ["--import-usage"], timeout: 240)
+            return try JSONDecoder().decode(UsageSummary.self, from: data)
+        }
+        usageImportTask = job
+        defer {
+            usageImportTask = nil
+            usageBusy = false
+        }
+        do {
+            let result = try await job.value
+            guard usageActive, usageImportEnabled else { return }
             usage = result
-            usageDay = Ledger.day(Date())
+            let completed = result.refreshedAt ?? Date()
+            usageDay = Ledger.day(completed)
+            // A partial scan will be retried, even when the event stream is quiet.
+            scannedRolloutState = (result.unreadableRollouts ?? 0) == 0 ? checkpoint : nil
+            lastUsageScan = .now
             lastUsageRefresh = .now
-            usageUpdated = Date()
-        } else {
+            usageUpdated = completed
+            usageError = false
+        } catch is CancellationError {
+            return
+        } catch {
             usageError = true
         }
     }
+
 }
 
 struct Panel: View {
@@ -390,15 +473,24 @@ struct Panel: View {
             return nil
         }
         model.restoreBenchmarks()
+        updateCollectors()
         model.group.start(model)
         alerts.start()
         model.$foregroundInterval.combineLatest(model.$backgroundInterval, model.$backgroundSampling)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.updateCollectors() }
             .store(in: &preferences)
+        button.imagePosition = .imageLeading
+        button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize(for: .small), weight: .regular)
         model.$menuMetric.combineLatest(model.$hardware, model.$traffic)
+            .map { Self.statusTitle(metric: $0, hardware: $1, traffic: $2) }
+            .removeDuplicates()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _, _, _ in self?.updateStatusItem() }
+            .sink { [weak button] title in button?.title = title }
+            .store(in: &preferences)
+        model.group.$folder.combineLatest(model.$usageImportEnabled)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateCollectors() }
             .store(in: &preferences)
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(suspendPanel(_:)),
@@ -420,9 +512,10 @@ struct Panel: View {
         localMetrics?.cancel()
         localMetrics = nil
         sampling?.cancel()
+        model.setUsageActive(false)
         model.group.stop()
         model.cancelNetwork()
-        model.cancelCodexLogin()
+        model.stopCodexWork()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
@@ -439,21 +532,16 @@ struct Panel: View {
         NSMenu.popUpContextMenu(menu, with: event, for: button)
     }
 
-    private func updateStatusItem() {
-        guard let button = item.button else { return }
-        button.imagePosition = .imageLeading
-        let hardware = model.hardware
-        switch model.menuMetric {
-        case "cpu": button.title = hardware?.cpu_active_ratio.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "—"
+    private static func statusTitle(metric: String, hardware: Hardware?, traffic: Traffic?) -> String {
+        switch metric {
+        case "cpu": return hardware?.cpu_active_ratio.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "—"
         case "memory":
-            if let usage = hardware?.memory?.ram_usage, let total = hardware?.memory?.ram_total, total > 0 {
-                button.title = (usage / total).formatted(.percent.precision(.fractionLength(0)))
-            } else { button.title = "—" }
+            guard let usage = hardware?.memory?.ram_usage, let total = hardware?.memory?.ram_total, total > 0 else { return "—" }
+            return (usage / total).formatted(.percent.precision(.fractionLength(0)))
         case "network":
-            button.title = model.traffic.map { "↓ " + ($0.downloadBytesPerSecond / 1024).formatted(.number.precision(.fractionLength(0))) + " KiB/s" } ?? "—"
-        default: button.title = ""
+            return traffic.map { "↓ " + ($0.downloadBytesPerSecond / 1024).formatted(.number.precision(.fractionLength(0))) + " KiB/s" } ?? "—"
+        default: return ""
         }
-        button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize(for: .small), weight: .regular)
     }
 
     @objc private func suspendPanel(_ notification: Notification) {
@@ -504,7 +592,9 @@ struct Panel: View {
 
     private func updateCollectors() {
         let foreground = panel != nil || dashboardWindow.map { $0.isVisible && !$0.isMiniaturized } == true
-        if !isSuspended && foreground {
+        let usageEnabled = !isSuspended && model.usageImportEnabled
+        model.setUsageActive(usageEnabled && (foreground || model.group.folder != nil))
+        if usageEnabled && foreground {
             if usageRefresh == nil {
                 usageRefresh = Task { [weak self] in
                     while !Task.isCancelled {

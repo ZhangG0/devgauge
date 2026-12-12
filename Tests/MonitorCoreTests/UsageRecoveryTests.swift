@@ -120,6 +120,32 @@ final class UsageRecoveryTests: XCTestCase {
         }
     }
 
+
+    func testStreamingFilterHandlesSplitHeadersAndOversizedRecords() throws {
+        try withDirectory { dir in
+            let file = dir.appendingPathComponent("rollout-streamed.jsonl")
+            let canonical = #"{"timestamp":"2026-12-12T00:00:00Z","type":"response_item","payload":{"text":""#
+            let end = #""}}"# + "\n"
+            // Start the next record with only eight bytes left in the first read block.
+            let padding = String(repeating: "a", count: 65_536 - 8 - canonical.utf8.count - end.utf8.count)
+            let event = #"{"timestamp":"2026-12-12T00:00:00Z","type":"event_msg","payload":{"type":"agent_message","text":""#
+            let body = String(repeating: "b", count: 1_100_000)
+            let unclassified = #"{"type":"synthetic_event","payload":{"text":""#
+            let escapedMetric = token(total: 15, last: 6, at: 2)
+                .replacingOccurrences(of: "token_count", with: #"token\u005fcount"#)
+            let bytes = canonical + padding + end + event + body + end + unclassified + body + end
+                + token(total: 9, last: 9, at: 1) + escapedMetric
+            try Data(bytes.utf8).write(to: file)
+            var ledger = Ledger()
+            try ledger.ingest(file)
+            XCTAssertEqual(ledger.summary().total, 15)
+            XCTAssertEqual(ledger.skippedRecords, 1)
+            try ledger.ingest(file)
+            XCTAssertEqual(ledger.summary().total, 15)
+            XCTAssertEqual(ledger.skippedRecords, 1)
+        }
+    }
+
     func testCounterReplayAndCompactionCannotLowerHighWaterMark() throws {
         try withDirectory { dir in
             let file = dir.appendingPathComponent("rollout-counter.jsonl")

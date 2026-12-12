@@ -224,27 +224,46 @@ public struct Ledger: Equatable, Codable, Sendable {
         rolloutKeys = index
     }
 
-    private static let timestampPrefix = Data(#"{"timestamp":""#.utf8)
-    private static let rootTypePrefix = Data(#"","type":""#.utf8)
-    private static let eventType = Data(#"event_msg","payload":{"type":""#.utf8)
-    private static let ignoredTypes = ["response_item", "turn_context", "compacted"].map { Data("\($0)\"".utf8) }
-    private static let trackedEvents = ["token_count", "task_started", "task_complete", "task_failed", "turn_aborted", "error"]
-        .map { Data("\($0)\"".utf8) }
+    private static let timestampPrefix: StaticString = #"{"timestamp":""#
+    private static let rootTypePrefix: StaticString = #"","type":""#
+    private static let eventType: StaticString = #"event_msg","payload":{"type":""#
+    private static let ignoredTypes: [StaticString] = [#"response_item""#, #"turn_context""#, #"compacted""#]
+    private static let trackedEvents: [StaticString] = [
+        #"token_count""#, #"task_started""#, #"task_complete""#, #"task_failed""#, #"turn_aborted""#, #"error""#
+    ]
+    private static let headerLimit = 320
+    private static let lineLimit = 1_048_576
 
-    private static func knownUnrelated(_ line: Data) -> Bool {
-        // This is a fast path for Codex's canonical compact header. JSON with different key order
-        // or whitespace goes through the typed projection, which never decodes message bodies.
-        let prefix = line.prefix(320)
-        guard prefix.starts(with: timestampPrefix),
-              let quote = prefix.dropFirst(timestampPrefix.count).firstIndex(of: 34) else { return false }
-        let header = prefix.suffix(from: quote)
-        guard header.starts(with: rootTypePrefix) else { return false }
-        let rootType = header.dropFirst(rootTypePrefix.count)
-        if ignoredTypes.contains(where: { rootType.starts(with: $0) }) { return true }
-        guard rootType.starts(with: eventType) else { return false }
-        let event = rootType.dropFirst(eventType.count)
-        guard event.contains(34), !event.prefix(while: { $0 != 34 }).contains(92) else { return false }
-        return !trackedEvents.contains(where: { event.starts(with: $0) })
+    private static func firstByte(_ value: Int32, in bytes: UnsafeRawBufferPointer, from start: Int, to limit: Int) -> Int? {
+        guard start < limit, let base = bytes.baseAddress,
+              let result = memchr(base.advanced(by: start), value, limit - start) else { return nil }
+        return base.distance(to: UnsafeRawPointer(result))
+    }
+
+    private static func knownUnrelated(_ bytes: UnsafeRawBufferPointer) -> Bool {
+        // Match only Codex's canonical compact header. Other shapes use the typed
+        // projection, which skips conversation fields without decoding them.
+        let limit = min(bytes.count, headerLimit)
+        guard let base = bytes.baseAddress else { return false }
+        func matches(_ prefix: StaticString, at offset: Int) -> Bool {
+            offset + prefix.utf8CodeUnitCount <= limit
+                && memcmp(base.advanced(by: offset), prefix.utf8Start, prefix.utf8CodeUnitCount) == 0
+        }
+        guard matches(timestampPrefix, at: 0),
+              let quote = firstByte(34, in: bytes, from: timestampPrefix.utf8CodeUnitCount, to: limit),
+              firstByte(92, in: bytes, from: timestampPrefix.utf8CodeUnitCount, to: quote) == nil,
+              matches(rootTypePrefix, at: quote) else { return false }
+        let root = quote + rootTypePrefix.utf8CodeUnitCount
+        if ignoredTypes.contains(where: { matches($0, at: root) }) { return true }
+        guard matches(eventType, at: root) else { return false }
+        let event = root + eventType.utf8CodeUnitCount
+        guard let end = firstByte(34, in: bytes, from: event, to: limit),
+              firstByte(92, in: bytes, from: event, to: end) == nil else { return false }
+        return !trackedEvents.contains(where: { matches($0, at: event) })
+    }
+
+    private enum LineState {
+        case buffering, unrelated, oversized
     }
 
     private static func anonymousID(_ id: String) -> Data {
@@ -260,7 +279,11 @@ public struct Ledger: Equatable, Codable, Sendable {
     }
     // Called only with a complete newline-delimited record.
     mutating func apply(_ line: Data, cursor: inout Cursor) {
-        guard !cursor.forked, !Self.knownUnrelated(line) else { return }
+        guard !cursor.forked, !line.withUnsafeBytes(Self.knownUnrelated) else { return }
+        applyRelevant(line, cursor: &cursor)
+    }
+
+    private mutating func applyRelevant(_ line: Data, cursor: inout Cursor) {
         guard let record = try? JSONDecoder().decode(RolloutRecord.self, from: line) else {
             skippedRecords += 1
             return
@@ -436,9 +459,9 @@ public struct Ledger: Equatable, Codable, Sendable {
         if file.size > cursor.offset {
             try file.handle.seek(toOffset: cursor.offset)
             var pending = Data()
-            var dropping = false
+            var state = LineState.buffering
             var position = cursor.offset
-            var buffer = Data(count: 65_536)
+            var buffer = [UInt8](repeating: 0, count: 65_536)
             while position < file.size {
                 let requested = min(buffer.count, Int(clamping: file.size - position))
                 let count = buffer.withUnsafeMutableBytes {
@@ -449,35 +472,47 @@ public struct Ledger: Equatable, Codable, Sendable {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
                 if count == 0 { break }
-                let chunk = buffer.prefix(count)
                 func consumeChunk() {
-                    var start = chunk.startIndex
-                    while start < chunk.endIndex {
-                        let newline = chunk[start...].firstIndex(of: 10)
-                        let end = newline ?? chunk.endIndex
-                        if !dropping {
-                            if pending.count + (end - start) > 1_048_576 {
-                                if pending.count < 320 {
-                                    pending.append(contentsOf: chunk[start..<min(end, start + 320 - pending.count)])
+                    buffer.withUnsafeBytes { chunk in
+                        var start = 0
+                        while start < count {
+                            let newline = Self.firstByte(10, in: chunk, from: start, to: count)
+                            let end = newline ?? count
+                            let length = end - start
+                            if state == .buffering, !cursor.forked {
+                                // Inspect in-place, including rows that continue across chunks.
+                                // Search enough of a split header to avoid retaining the body when possible.
+                                let bytes = UnsafeRawBufferPointer(rebasing: chunk[start..<end])
+                                if pending.isEmpty, Self.knownUnrelated(bytes) {
+                                    state = .unrelated
+                                } else {
+                                    let needsHeader = !pending.isEmpty && pending.count < Self.headerLimit
+                                    let fits = pending.count + length <= Self.lineLimit
+                                    if fits {
+                                        pending.append(contentsOf: bytes)
+                                    } else if needsHeader {
+                                        pending.append(contentsOf: bytes.prefix(Self.headerLimit - pending.count))
+                                    }
+                                    if needsHeader, !pending.isEmpty, pending.withUnsafeBytes(Self.knownUnrelated) {
+                                        state = .unrelated
+                                    } else if !fits {
+                                        state = .oversized
+                                    }
                                 }
-                                if pending.count > 320 { pending = Data(pending.prefix(320)) }
-                                dropping = true
-                            } else {
-                                pending.append(contentsOf: chunk[start..<end])
                             }
+                            position += UInt64(length)
+                            guard let newline else { break }
+                            if state == .oversized {
+                                additions.skippedRecords += 1
+                            } else if state == .buffering, !pending.isEmpty {
+                                additions.applyRelevant(pending, cursor: &cursor)
+                            }
+                            pending.removeAll(keepingCapacity: true)
+                            state = .buffering
+                            position += 1
+                            cursor.offset = position
+                            start = newline + 1
                         }
-                        position += UInt64(end - start)
-                        guard let newline else { break }
-                        if dropping {
-                            if !Self.knownUnrelated(pending) { additions.skippedRecords += 1 }
-                        } else if !pending.isEmpty {
-                            additions.apply(pending, cursor: &cursor)
-                        }
-                        pending.removeAll(keepingCapacity: true)
-                        dropping = false
-                        position += 1
-                        cursor.offset = position
-                        start = newline + 1
                     }
                 }
                 #if canImport(Darwin)
@@ -563,14 +598,20 @@ public enum LocalStore {
     }
 
     public static func load<T: Decodable>(_ type: T.Type, from url: URL) throws -> T? {
+        guard let data = try readData(from: url) else { return nil }
+        return try JSONDecoder().decode(type, from: data)
+    }
+
+    private static func readData(from url: URL) throws -> Data? {
         do {
             let file = try openPrivateRegularFile(url)
             defer { try? file.handle.close() }
-            return try JSONDecoder().decode(type, from: file.handle.readToEnd() ?? Data())
+            return try file.handle.readToEnd() ?? Data()
         } catch let error as POSIXError where error.code == .ENOENT {
             return nil
         }
     }
+
     public static func save<T: Encodable>(_ value: T, to url: URL) throws {
         try writePrivate(encode(value), to: url)
     }
@@ -635,8 +676,8 @@ public enum LocalStore {
         try withUsageLock(in: folder) {
             let location = folder.appendingPathComponent("usage.json")
             let backupURL = folder.appendingPathComponent("usage-backup.json")
-            let previous = try max(readCopy(at: location).value?.revision ?? 0,
-                                   readCopy(at: backupURL).value?.revision ?? 0)
+            let (primary, backup) = try readCopies(primary: location, backup: backupURL)
+            let previous = max(primary.value?.revision ?? 0, backup.value?.revision ?? 0)
             guard previous < UInt64.max else { throw CocoaError(.fileWriteUnknown) }
             var empty = Ledger()
             empty.version = currentLedgerVersion
@@ -658,9 +699,21 @@ public enum LocalStore {
 
     private struct LedgerVersion: Decodable { let version: Int }
 
-    private static func readCopy(at url: URL) throws -> LedgerCopy {
+    private static func readCopies(primary: URL, backup: URL) throws -> (LedgerCopy, LedgerCopy) {
+        let primaryData = try readData(from: primary)
+        let backupData = try readData(from: backup)
+        let ledger = try readCopy(primaryData)
+        // Both files receive the same bytes on a successful commit. A mutation or
+        // interrupted commit still gets an independent decode and revision check.
+        if primaryData == backupData { return (ledger, ledger) }
+        return (ledger, try readCopy(backupData))
+    }
+
+    private static func readCopy(_ data: Data?) throws -> LedgerCopy {
+        guard let data else { return .missing }
+        let decoder = JSONDecoder()
         do {
-            guard let ledger = try load(Ledger.self, from: url) else { return .missing }
+            let ledger = try decoder.decode(Ledger.self, from: data)
             // An older binary must not roll a future ledger back to a format it knows.
             guard (1...currentLedgerVersion).contains(ledger.version) else { throw CocoaError(.fileReadUnsupportedScheme) }
             guard (0...1_000_000_000_000).contains(ledger.skippedRecords), ledger.days.values.allSatisfy(validTotals),
@@ -668,7 +721,8 @@ public enum LocalStore {
             return .available(ledger)
         } catch is DecodingError {
             // Future formats may remove fields required by the current decoder.
-            if let header = try? load(LedgerVersion.self, from: url), !(1...currentLedgerVersion).contains(header.version) {
+            if let header = try? decoder.decode(LedgerVersion.self, from: data),
+               !(1...currentLedgerVersion).contains(header.version) {
                 throw CocoaError(.fileReadUnsupportedScheme)
             }
             return .damaged
@@ -694,8 +748,7 @@ public enum LocalStore {
 
     static func updateLedger(at location: URL, update: (inout Ledger) throws -> Void) throws -> UsageSummary {
         let backupURL = location.deletingLastPathComponent().appendingPathComponent("usage-backup.json")
-        let primary = try readCopy(at: location)
-        let backup = try readCopy(at: backupURL)
+        let (primary, backup) = try readCopies(primary: location, backup: backupURL)
         let original = try latestLedger(primary: primary, backup: backup)
         let restored = original != nil && original != primary.value
         var ledger = original ?? Ledger()
@@ -720,8 +773,8 @@ public enum LocalStore {
 
     public static func loadUsageAnalysis() throws -> UsageAnalysis? {
         let folder = try directory()
-        let primary = try readCopy(at: folder.appendingPathComponent("usage.json"))
-        let backup = try readCopy(at: folder.appendingPathComponent("usage-backup.json"))
+        let (primary, backup) = try readCopies(primary: folder.appendingPathComponent("usage.json"),
+                                               backup: folder.appendingPathComponent("usage-backup.json"))
         return try latestLedger(primary: primary, backup: backup).map(UsageAnalysis.init)
     }
 

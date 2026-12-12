@@ -37,6 +37,10 @@ open .build/MacMonitor.app
 
 手动测速在临时 Codex 会话里提交一条固定的合成提示词，可能消耗订阅额度。可查看首 Token 延迟（TTFT）、估算可见输出速度（Token/s）和端到端耗时。对比时优先选同一模型的近期样本，并参考独立的网络测速结果。
 
+### 可选的 GitHub Copilot 额度
+
+在「AI 性能 → GitHub Copilot → 配置」中选择 Node.js、含有 `package.json` 的官方 SDK 安装目录和官方 Copilot CLI 可执行文件。「刷新额度」通过 SDK 的只读方法查询，使用 CLI 已有授权。应用只在点击查询时启动本机 SDK 进程，查询不会自动安装软件或开启 Copilot 会话。Copilot 与 Codex 的额度分别展示。 [GitHub Copilot SDK 用量与计费](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing)
+
 ## 在同一 Dashboard 查看多台 Mac
 
 1. 在各台 Mac 的 **Dashboard → Devices** 中选择同一个私人同步文件夹，例如专用的 iCloud Drive 子目录。
@@ -48,6 +52,8 @@ open .build/MacMonitor.app
 用量按设备展示。复制到多台 Mac 的同一会话可能同时出现在多行。订阅额度留在本机。可在当前 Mac 隐藏一行，或在停止共享时选择清理本机快照。清理旧安装的快照之前，先停止对应安装的共享。跨机传播和版本历史由目录同步服务管理。
 
 ## 统计口径与账本恢复
+
+应用打开窗口或开启设备共享时，通过文件系统事件跳过目录没有变化时的扫描。日志变化、监听重启、跨 UTC 日界或到达定期补扫间隔时，会重新检查日志。
 
 总量为输入加输出。缓存输入已经包含在输入里，推理输出已经包含在输出里。例如输入 10 万、缓存 8 万、输出 2 万，总量是 12 万，缓存命中率是 80%。成功率以可识别的完成和失败轮次计算。
 

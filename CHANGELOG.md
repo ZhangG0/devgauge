@@ -11,13 +11,15 @@
 
 ### Codex and network
 
+- Add an opt-in Copilot quota connector for a locally installed official SDK and CLI.
 - Render Codex quota buckets and windows from the official response, with plan, reset and refresh information when available.
-- Require confirmation for each synthetic model benchmark. Show recent performance samples with model, latency and output-speed information.
+- Require confirmation for each synthetic model benchmark. Show recent performance trends and P50/P95 for first visible Token, output rate and end-to-end time.
 - Use adaptive HTTPS transfer sizes, a bounded retry, cancellation and per-phase results for manual network tests. Keep live interface traffic separate from bandwidth results.
 
 ### Data and development
 
 - Pause local log imports, export numerical UTC totals, or confirm clearing the active ledger and its mirror in Settings.
+- Skip quiet rollout scans with FSEvents while retaining periodic reconciliation. Bound child process lifetime and reduce copying unrelated records while scanning.
 - Preserve historical UTC usage in the ledger while recording local-day totals for eligible new imports. Use revisioned recovery copies and avoid rewriting equivalent ledgers.
 - Show daily averages, period comparisons, recorded turn metrics and a yearly heatmap in AI Usage.
 - Add macOS CI for Swift tests and the signed Release app build. Live service and hardware acceptance remains a separate local check.

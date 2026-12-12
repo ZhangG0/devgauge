@@ -30,7 +30,17 @@ public enum CodexBenchmark {
     ]
 
     public static func isSignedIn() throws -> Bool {
-        try withServer(timeout: 12) { Self.isChatGPTAccount(try $0.call("account/read", id: 3, params: ["refreshToken": false])) }
+        try checkAccount(cancellation: nil)
+    }
+
+    public static func checkAccountCancellable() async throws -> Bool {
+        try await ProcessCancellation.perform { try checkAccount(cancellation: $0) }
+    }
+
+    private static func checkAccount(cancellation: ProcessCancellation?) throws -> Bool {
+        try withServer(timeout: 12, cancellation: cancellation) {
+            Self.isChatGPTAccount(try $0.call("account/read", id: 3, params: ["refreshToken": false]))
+        }
     }
 
     public static func signIn(onCode: @escaping @MainActor @Sendable (CodexDeviceCode) -> Void) async throws {
@@ -190,6 +200,12 @@ public enum CodexBenchmark {
         try withServer(timeout: 65, runBenchmark)
     }
 
+    public static func runCancellable() async throws -> CodexResult {
+        try await ProcessCancellation.perform {
+            try withServer(timeout: 65, cancellation: $0, runBenchmark)
+        }
+    }
+
     private static func runBenchmark(_ rpc: RPC) throws -> CodexResult {
         let account = try rpc.call("account/read", id: 3, params: ["refreshToken": false])
         guard isChatGPTAccount(account) else { throw CodexBenchmarkError.subscriptionRequired }
@@ -313,6 +329,10 @@ public struct CodexQuota: QuotaProvider {
     public init() {}
     public func readQuota() throws -> SubscriptionQuota { try CodexBenchmark.quota() }
 
+    public func readQuotaCancellable() async throws -> SubscriptionQuota {
+        try await ProcessCancellation.perform { try CodexBenchmark.quota(cancellation: $0) }
+    }
+
     static func parse(_ response: [String: Any], accountPlan: String? = nil,
                       now: Date = Date()) throws -> SubscriptionQuota {
         let mapped = response["rateLimitsByLimitId"] as? [String: Any]
@@ -348,8 +368,8 @@ public struct CodexQuota: QuotaProvider {
 }
 
 extension CodexBenchmark {
-    fileprivate static func quota() throws -> SubscriptionQuota {
-        try withServer(timeout: 18) { rpc in
+    fileprivate static func quota(cancellation: ProcessCancellation? = nil) throws -> SubscriptionQuota {
+        try withServer(timeout: 18, cancellation: cancellation) { rpc in
             let account = try rpc.call("account/read", id: 3, params: ["refreshToken": false])
             guard isChatGPTAccount(account) else { throw CodexBenchmarkError.subscriptionRequired }
             let result = try rpc.call("account/rateLimits/read", id: 4, params: ["excludeResetCreditDetails": true])
