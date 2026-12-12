@@ -118,6 +118,29 @@ import MonitorCore
         await operation.value
     }
 
+    func remove(_ device: UUID) async {
+        guard let folder, device != id, !suspended else { return }
+        let revision = self.revision
+        let preceding = pending
+        let operation = Task { [weak self] in
+            await preceding?.value
+            guard self?.revision == revision else { return }
+            do {
+                try await Task.detached(priority: .utility) {
+                    try DeviceSnapshot.removeSnapshot(of: device, in: folder)
+                }.value
+                guard self?.revision == revision else { return }
+                self?.devices.removeAll { $0.id == device }
+                self?.error = false
+            } catch {
+                guard self?.revision == revision else { return }
+                self?.error = true
+            }
+        }
+        pending = operation
+        await operation.value
+    }
+
     func hide(_ device: UUID) {
         hidden.insert(device)
         UserDefaults.standard.set(hidden.map(\.uuidString), forKey: "hiddenDevices")
@@ -150,24 +173,46 @@ import MonitorCore
 struct DevicesView: View {
     @ObservedObject var group: DeviceGroup
     @ObservedObject var model: Model
-    @State private var showStop = false
+    private enum Confirmation {
+        case stop
+        case remove(UUID)
+    }
+
+    @State private var confirmation: Confirmation?
+    @State private var showConfirmation = false
+
+    private var confirmationTitle: LocalizedStringKey {
+        if case .remove = confirmation { return "Remove the device snapshot?" }
+        return "Stop sharing this Mac?"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 if group.folder != nil {
                     Button("Refresh") { Task { await group.exchange(model) } }
-                    Button("Stop Sharing…") { showStop = true }
+                    Button("Stop Sharing…") { confirm(.stop) }
                 } else {
                     Button("Choose Shared Folder…") { group.chooseFolder(model: model) }
                 }
                 if !group.hidden.isEmpty { Button("Show Hidden Devices") { group.showAll() } }
             }
-            .confirmationDialog("Stop sharing this Mac?", isPresented: $showStop) {
-                Button("Stop and Remove My Snapshot", role: .destructive) {
-                    group.configure(nil, model: model, removeLocalSnapshot: true)
+            .confirmationDialog(confirmationTitle, isPresented: $showConfirmation, presenting: confirmation) { action in
+                switch action {
+                case .stop:
+                    Button("Stop and Remove My Snapshot", role: .destructive) {
+                        group.configure(nil, model: model, removeLocalSnapshot: true)
+                    }
+                    Button("Stop and Keep My Snapshot") { group.configure(nil, model: model) }
+                case .remove(let device):
+                    Button("Remove Snapshot", role: .destructive) {
+                        Task { await group.remove(device) }
+                    }
                 }
-                Button("Stop and Keep My Snapshot") { group.configure(nil, model: model) }
+            } message: { action in
+                if case .remove = action {
+                    Text("This removes the device’s snapshot from the shared folder. If the device is still sharing, it can publish a new snapshot.")
+                }
             }
             if group.error {
                 Label("The last sync operation failed. Check the folder and its permissions.", systemImage: "exclamationmark.circle")
@@ -193,6 +238,11 @@ struct DevicesView: View {
         }
     }
 
+    private func confirm(_ action: Confirmation) {
+        confirmation = action
+        showConfirmation = true
+    }
+
     private func deviceRow(_ device: DeviceSnapshot, now: Date) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -201,7 +251,13 @@ struct DevicesView: View {
                 if device.id == group.id { Text("This Mac").foregroundStyle(.secondary) }
                 Spacer()
                 if device.id != group.id {
-                    Button("Hide") { group.hide(device.id) }.buttonStyle(.borderless)
+                    Menu("Manage Device") {
+                        Button("Hide") { group.hide(device.id) }
+                        Button("Remove Snapshot…", role: .destructive) {
+                            confirm(.remove(device.id))
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
                 }
             }
             HStack {

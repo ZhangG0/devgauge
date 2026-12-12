@@ -5,7 +5,7 @@
 ### Dashboard and device monitoring
 
 - Added a separate Dashboard for overview, devices, AI usage, AI performance, network and settings.
-- Expanded private folder snapshots with device aliases and types, hardware-sample time, disk availability and thirty-day local token totals. Added snapshot status and controls to hide devices or stop sharing and remove the local snapshot.
+- Expanded private folder snapshots with device aliases and types, hardware-sample time, disk availability and thirty-day local token totals. Added snapshot status, conflict-copy selection, and confirmation before removing a device snapshot.
 - Added optional background hardware sampling and adjustable refresh intervals. Device usage remains scoped to the source Mac.
 - Added menu bar metric selection, open at login, notification thresholds and daily usage export.
 

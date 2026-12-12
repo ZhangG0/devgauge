@@ -98,6 +98,9 @@ struct CopilotQuotaView: View {
                 message = "Check the Node.js, SDK and CLI paths."
             } catch CopilotQuotaError.unsupportedSDK {
                 message = "The selected SDK does not support the official quota method."
+            } catch CopilotQuotaError.noQuotaAvailable {
+                quota = nil
+                message = "Copilot returned no quota buckets for the current authorization."
             } catch CopilotQuotaError.timedOut {
                 message = "The Copilot quota request timed out."
             } catch {

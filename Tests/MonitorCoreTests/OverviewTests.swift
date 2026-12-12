@@ -61,6 +61,50 @@ final class OverviewTests: XCTestCase {
         XCTAssertEqual(try b.exchange(in: directory).map(\.id), [b.id])
     }
 
+    func testExchangeSelectsTheNewestValidCopyAndRemovesOnlyTheRequestedDevice() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+
+        let now = Date()
+        let writer = DeviceSnapshot(id: UUID(), date: now.addingTimeInterval(-60), usage: nil, hardware: nil,
+                                    traffic: nil, name: "Original")
+        let reader = DeviceSnapshot(id: UUID(), date: now, usage: nil, hardware: nil, traffic: nil)
+        _ = try writer.exchange(in: directory)
+        let base = directory.appendingPathComponent("MacMonitor-Devices")
+        let newer = DeviceSnapshot(id: writer.id, date: now.addingTimeInterval(-30), usage: nil, hardware: nil,
+                                   traffic: nil, name: "Renamed")
+        let copy = base.appendingPathComponent(writer.id.uuidString + " (conflicted copy).json")
+        try LocalStore.save(newer, to: copy)
+        let future = DeviceSnapshot(id: writer.id, date: now.addingTimeInterval(10000), usage: nil, hardware: nil,
+                                    traffic: nil, name: "Invalid future clock")
+        try LocalStore.save(future, to: base.appendingPathComponent(writer.id.uuidString + " (future).json"))
+        let unrelated = base.appendingPathComponent(writer.id.uuidString + " (unrelated).json")
+        try LocalStore.save(reader, to: unrelated)
+
+        let results = try reader.exchange(in: directory)
+        XCTAssertEqual(results.map(\.id), [reader.id, writer.id])
+        XCTAssertEqual(results.last?.displayName, "Renamed")
+        try DeviceSnapshot.removeSnapshot(of: writer.id, in: directory)
+        XCTAssertFalse(manager.fileExists(atPath: copy.path))
+        XCTAssertTrue(manager.fileExists(atPath: unrelated.path))
+        XCTAssertEqual(try reader.exchange(in: directory).map(\.id), [reader.id])
+    }
+
+    func testRemoveCannotDeleteADirectoryAtASnapshotName() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let id = UUID()
+        let unrelated = directory.appendingPathComponent("MacMonitor-Devices").appendingPathComponent(id.uuidString + ".json")
+        try manager.createDirectory(at: unrelated, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        let marker = unrelated.appendingPathComponent("unrelated.txt")
+        try Data("test".utf8).write(to: marker)
+        XCTAssertThrowsError(try DeviceSnapshot.removeSnapshot(of: id, in: directory))
+        XCTAssertTrue(manager.fileExists(atPath: marker.path))
+    }
+
     func testSyncRejectsSymlinkDestination() throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

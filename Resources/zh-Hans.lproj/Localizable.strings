@@ -180,3 +180,9 @@
 "Could not fetch Copilot limits. Check the CLI’s authorization and network." = "无法获取 Copilot 额度，请检查 CLI 的授权状态和网络连接。";
 "End-to-end time" = "端到端耗时";
 "Performance metric" = "性能指标";
+"Copilot returned no quota buckets for the current authorization." = "Copilot 未针对当前授权返回可显示的额度桶。";
+"Manage Device" = "管理设备";
+"Remove the device snapshot?" = "移除此设备快照？";
+"Remove Snapshot…" = "移除快照…";
+"Remove Snapshot" = "移除快照";
+"This removes the device’s snapshot from the shared folder. If the device is still sharing, it can publish a new snapshot." = "这会从共享目录移除设备快照。如果设备仍在共享，它可以发布新的快照。";

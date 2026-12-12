@@ -31,7 +31,9 @@ final class CopilotQuotaTests: XCTestCase {
             (#"{"status":"unsupported"}"#, .unsupportedSDK),
             (#"{"status":"timedOut"}"#, .timedOut),
             (#"{"status":"failed"}"#, .queryFailed),
-            (#"{"status":"ok","snapshots":{}}"#, .invalidResponse)
+            (#"{"status":"ok"}"#, .invalidResponse),
+            (#"{"status":"ok","snapshots":[]}"#, .invalidResponse),
+            (#"{"status":"ok","snapshots":{"chat":{}}}"#, .invalidResponse)
         ]
         for (reply, expected) in failures {
             XCTAssertThrowsError(try CopilotQuota.parse(Data(reply.utf8))) { error in
@@ -42,6 +44,12 @@ final class CopilotQuotaTests: XCTestCase {
             nodePath: "node", sdkPath: "/missing/sdk", cliPath: "/usr/bin/false"
         )).readQuota()) { error in
             XCTAssertEqual(error as? CopilotQuotaError, .prerequisitesMissing)
+        }
+    }
+
+    func testValidEmptyBucketMapReportsNoQuotaAvailable() {
+        XCTAssertThrowsError(try CopilotQuota.parse(Data(#"{"status":"ok","snapshots":{}}"#.utf8))) { error in
+            XCTAssertEqual(error as? CopilotQuotaError, .noQuotaAvailable)
         }
     }
 

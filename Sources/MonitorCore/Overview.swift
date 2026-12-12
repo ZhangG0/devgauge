@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 public struct QuotaWindow: Decodable, Identifiable, Sendable {
     public let usedPercent: Double
@@ -93,9 +98,22 @@ public struct DeviceSnapshot: Codable, Identifiable, Sendable {
 
     public static func removeSnapshot(of id: UUID, in folder: URL) throws {
         let base = try storage(in: folder, create: false)
-        let url = base.appendingPathComponent(id.uuidString + ".json")
-        do { try FileManager.default.removeItem(at: url) }
-        catch CocoaError.fileNoSuchFile { }
+        let manager = FileManager.default
+        let canonical = base.appendingPathComponent(id.uuidString + ".json")
+        // A sync provider can materialize a conflict as another file. Remove a
+        // noncanonical copy only if its contents confirm the selected ID.
+        let siblings = try manager.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)
+        for url in siblings where url != canonical && identity(of: url)?.id == id {
+            if decode(url, id: id) != nil { try unlinkSnapshot(url) }
+        }
+        try unlinkSnapshot(canonical)
+    }
+
+    private static func unlinkSnapshot(_ file: URL) throws {
+        // unlink refuses directories at a snapshot name and never follows a link.
+        if unlink(file.path) != 0 && errno != ENOENT {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     private static func storage(in folder: URL, create: Bool) throws -> URL {
@@ -115,29 +133,72 @@ public struct DeviceSnapshot: Codable, Identifiable, Sendable {
     }
 
     private static func read(in folder: URL, writing snapshot: Self) throws -> [Self] {
-        let fm = FileManager.default
+        let manager = FileManager.default
         let base = try storage(in: folder, create: true)
         try LocalStore.save(snapshot, to: base.appendingPathComponent(snapshot.id.uuidString + ".json"))
-        var result = [snapshot]
-        for url in try fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil) {
-            guard url.pathExtension == "json", let key = UUID(uuidString: url.deletingPathExtension().lastPathComponent),
-                  key != snapshot.id, key.uuidString + ".json" == url.lastPathComponent,
-                  let file = try? LocalStore.openPrivateRegularFile(url) else { continue }
-            defer { try? file.handle.close() }
-            guard file.size <= 8192, let data = try? file.handle.read(upToCount: 8193),
-                  data.count <= 8192, let other = try? JSONDecoder().decode(Self.self, from: data),
-                  other.id == key, other.date.timeIntervalSince1970.isFinite,
-                  other.date >= Date(timeIntervalSince1970: 0), other.date <= Date.distantFuture,
-                  (other.today ?? 0) >= 0, (other.week ?? 0) >= 0, (other.month ?? 0) >= 0,
-                  (other.availableDiskBytes ?? 0) >= 0,
-                  (other.name?.count ?? 0) <= 48,
-                  other.name?.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) != true,
-                  other.deviceType == nil || ["Mac", "Mac mini", "MacBook", "iMac", "Mac Studio", "Mac Pro"].contains(other.deviceType ?? ""),
-                  [other.cpu, other.gpu].compactMap({ $0 }).allSatisfy({ (0...1).contains($0) }),
-                  [other.ramGiB, other.download, other.upload].compactMap({ $0 }).allSatisfy({ $0.isFinite && $0 >= 0 }),
-                  other.sampledAt.map({ $0.timeIntervalSince1970.isFinite && $0 <= other.date }) ?? true else { continue }
-            result.append(other)
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isUbiquitousItemKey,
+                                        .ubiquitousItemDownloadingStatusKey, .ubiquitousItemHasUnresolvedConflictsKey]
+        let urls = try manager.contentsOfDirectory(at: base, includingPropertiesForKeys: Array(keys))
+        var peers: [UUID: (snapshot: Self, canonical: Bool)] = [:]
+        let now = Date()
+        for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard let identity = identity(of: url), identity.id != snapshot.id,
+                  let properties = try? url.resourceValues(forKeys: keys),
+                  properties.isSymbolicLink != true else { continue }
+            #if os(macOS)
+            if properties.isUbiquitousItem == true, let state = properties.ubiquitousItemDownloadingStatus,
+               state != .current {
+                try? manager.startDownloadingUbiquitousItem(at: url)
+                if state == .notDownloaded { continue }
+            }
+            #endif
+
+            func consider(_ candidate: Self?, canonical: Bool) {
+                guard let candidate, candidate.date <= now.addingTimeInterval(60) else { return }
+                if let prior = peers[identity.id] {
+                    guard candidate.date > prior.snapshot.date ||
+                          (candidate.date == prior.snapshot.date && canonical && !prior.canonical) else { return }
+                }
+                peers[identity.id] = (candidate, canonical)
+            }
+
+            consider(decode(url, id: identity.id), canonical: identity.canonical)
+            #if os(macOS)
+            if properties.ubiquitousItemHasUnresolvedConflicts == true {
+                for version in NSFileVersion.unresolvedConflictVersionsOfItem(at: url) ?? [] {
+                    consider(decode(version.url, id: identity.id), canonical: false)
+                }
+            }
+            #endif
         }
-        return result.sorted { $0.date > $1.date }
+        return ([snapshot] + peers.values.map(\.snapshot)).sorted { $0.date > $1.date }
+    }
+
+    private static func identity(of url: URL) -> (id: UUID, canonical: Bool)? {
+        guard url.pathExtension.lowercased() == "json" else { return nil }
+        let stem = url.deletingPathExtension().lastPathComponent
+        let prefix = stem.prefix(36)
+        guard let id = UUID(uuidString: String(prefix)) else { return nil }
+        let suffix = stem.dropFirst(prefix.count)
+        guard suffix.isEmpty || suffix.first?.isWhitespace == true || suffix.first == "(" else { return nil }
+        return (id, suffix.isEmpty)
+    }
+
+    private static func decode(_ location: URL, id: UUID) -> Self? {
+        guard let file = try? LocalStore.openPrivateRegularFile(location) else { return nil }
+        defer { try? file.handle.close() }
+        guard file.size <= 8192, let data = try? file.handle.read(upToCount: 8193),
+              data.count <= 8192, let snapshot = try? JSONDecoder().decode(Self.self, from: data),
+              snapshot.id == id, snapshot.date.timeIntervalSince1970.isFinite,
+              snapshot.date >= Date(timeIntervalSince1970: 0), snapshot.date <= Date.distantFuture,
+              (snapshot.today ?? 0) >= 0, (snapshot.week ?? 0) >= 0, (snapshot.month ?? 0) >= 0,
+              (snapshot.availableDiskBytes ?? 0) >= 0,
+              (snapshot.name?.count ?? 0) <= 48,
+              snapshot.name?.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) != true,
+              snapshot.deviceType == nil || ["Mac", "Mac mini", "MacBook", "iMac", "Mac Studio", "Mac Pro"].contains(snapshot.deviceType ?? ""),
+              [snapshot.cpu, snapshot.gpu].compactMap({ $0 }).allSatisfy({ (0...1).contains($0) }),
+              [snapshot.ramGiB, snapshot.download, snapshot.upload].compactMap({ $0 }).allSatisfy({ $0.isFinite && $0 >= 0 }),
+              snapshot.sampledAt.map({ $0.timeIntervalSince1970.isFinite && $0 <= snapshot.date }) ?? true else { return nil }
+        return snapshot
     }
 }

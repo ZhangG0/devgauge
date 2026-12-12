@@ -2,7 +2,7 @@
 import Foundation
 
 public enum CopilotQuotaError: Error, Equatable {
-    case prerequisitesMissing, unsupportedSDK, queryFailed, timedOut, invalidResponse
+    case prerequisitesMissing, unsupportedSDK, queryFailed, timedOut, noQuotaAvailable, invalidResponse
 }
 
 /// An explicit, local integration with the official Copilot SDK's account.getQuota method.
@@ -19,6 +19,8 @@ public struct CopilotQuota: QuotaProvider {
         }
     }
 
+    // Leave time for the SDK to retire its CLI after the 22-second request deadline.
+    private static let watchdogTimeout: TimeInterval = 30
     private let configuration: Configuration
 
     public init(configuration: Configuration) {
@@ -29,7 +31,7 @@ public struct CopilotQuota: QuotaProvider {
         let (scratch, arguments) = try prepare()
         defer { try? FileManager.default.removeItem(at: scratch) }
         do {
-            let data = try ProcessRunner.run(configuration.nodePath, arguments, timeout: 18)
+            let data = try ProcessRunner.run(configuration.nodePath, arguments, timeout: Self.watchdogTimeout)
             return try Self.parse(data)
         } catch {
             throw Self.queryError(error)
@@ -41,7 +43,7 @@ public struct CopilotQuota: QuotaProvider {
         let (scratch, arguments) = try prepare()
         defer { try? FileManager.default.removeItem(at: scratch) }
         do {
-            let data = try await ProcessRunner.runCancellable(configuration.nodePath, arguments, timeout: 18)
+            let data = try await ProcessRunner.runCancellable(configuration.nodePath, arguments, timeout: Self.watchdogTimeout)
             return try Self.parse(data)
         } catch {
             throw Self.queryError(error)
@@ -70,7 +72,7 @@ public struct CopilotQuota: QuotaProvider {
     }
 
     private struct Reply: Decodable {
-        enum Status: String, Decodable { case ok, unsupported, failed, timedOut }
+        enum Status: String, Decodable { case ok, unsupported, failed, timedOut, invalidResponse }
         struct Snapshot: Decodable {
             let entitlementRequests: Int?
             let remainingPercentage: Double?
@@ -88,11 +90,13 @@ public struct CopilotQuota: QuotaProvider {
         case .unsupported: throw CopilotQuotaError.unsupportedSDK
         case .failed: throw CopilotQuotaError.queryFailed
         case .timedOut: throw CopilotQuotaError.timedOut
+        case .invalidResponse: throw CopilotQuotaError.invalidResponse
         case .ok: break
         }
-        guard let snapshots = reply.snapshots, !snapshots.isEmpty, snapshots.count <= 128 else {
+        guard let snapshots = reply.snapshots, snapshots.count <= 128 else {
             throw CopilotQuotaError.invalidResponse
         }
+        guard !snapshots.isEmpty else { throw CopilotQuotaError.noQuotaAvailable }
         let decoder = JSONDecoder()
         let timestamp = ISO8601DateFormatter()
         let fractionalTimestamp = ISO8601DateFormatter()
@@ -185,14 +189,20 @@ public struct CopilotQuota: QuotaProvider {
                 }
 
                 const deadline = new Promise((_, reject) => {
-                    timer = setTimeout(() => { expired = true; reject(); }, 10000);
+                    timer = setTimeout(() => { expired = true; reject(); }, 22000);
                 });
                 return await Promise.race([deadline, interrupted, (async () => {
                     await client.start();
                     if (typeof client.rpc?.account?.getQuota !== "function") return { status: "unsupported" };
-                    const { quotaSnapshots } = await client.rpc.account.getQuota({});
+                    const result = await client.rpc.account.getQuota({});
+                    const source = result?.quotaSnapshots;
+                    if (!source || typeof source !== "object" || Array.isArray(source)) {
+                        return { status: "invalidResponse" };
+                    }
+                    const entries = Object.entries(source);
+                    if (entries.length > 128) return { status: "invalidResponse" };
                     const snapshots = Object.create(null);
-                    for (const [key, value] of Object.entries(quotaSnapshots ?? {}).slice(0, 129)) {
+                    for (const [key, value] of entries) {
                         if (!/^[a-zA-Z0-9_-]{1,64}$/.test(key) || !value || typeof value !== "object") continue;
                         snapshots[key] = {
                             entitlementRequests: Number.isSafeInteger(value.entitlementRequests) ? value.entitlementRequests : null,
@@ -200,6 +210,7 @@ public struct CopilotQuota: QuotaProvider {
                             resetDate: typeof value.resetDate === "string" && value.resetDate.length <= 64 ? value.resetDate : null
                         };
                     }
+                    if (entries.length && !Object.keys(snapshots).length) return { status: "invalidResponse" };
                     return { status: "ok", snapshots };
                 })()]);
             } catch {

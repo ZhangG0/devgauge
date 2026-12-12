@@ -39,7 +39,7 @@ open .build/MacMonitor.app
 
 ### 可选的 GitHub Copilot 额度
 
-在「AI 性能 → GitHub Copilot → 配置」中选择 Node.js、含有 `package.json` 的官方 SDK 安装目录和官方 Copilot CLI 可执行文件。「刷新额度」通过 SDK 的只读方法查询，使用 CLI 已有授权。应用只在点击查询时启动本机 SDK 进程，查询不会自动安装软件或开启 Copilot 会话。Copilot 与 Codex 的额度分别展示。 [GitHub Copilot SDK 用量与计费](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing)
+在「AI 性能 → GitHub Copilot → 配置」中选择 Node.js、含有 `package.json` 的官方 SDK 安装目录和官方 Copilot CLI 可执行文件。「刷新额度」通过 SDK 的只读方法查询，使用 CLI 已有授权。应用只在点击查询时启动本机 SDK 进程，查询不会自动安装软件或开启 Copilot 会话。Copilot 与 Codex 的额度分别展示。如果服务端未返回额度桶，应用会提示当前授权下暂无可显示结果。 [GitHub Copilot SDK 用量与计费](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing)
 
 ## 在同一 Dashboard 查看多台 Mac
 
@@ -50,6 +50,8 @@ open .build/MacMonitor.app
 共享开启时，每台 Mac 约每两分钟更新 `MacMonitor-Devices/` 里的本机快照。按时间显示近期、过期或离线状态。快照时间和硬件采样时间分别表示同步状态与读数时间。来源 Mac 停止采样时，近期快照也可能没有硬件读数。
 
 用量按设备展示。复制到多台 Mac 的同一会话可能同时出现在多行。订阅额度留在本机。可在当前 Mac 隐藏一行，或在停止共享时选择清理本机快照。清理旧安装的快照之前，先停止对应安装的共享。跨机传播和版本历史由目录同步服务管理。
+
+遇到同一安装的快照冲突副本时，设备页只显示最新有效快照。「管理设备 → 移除快照」可在确认后清理该设备的文件。若源设备仍在共享，它可以再次发布快照。
 
 ## 统计口径与账本恢复
 

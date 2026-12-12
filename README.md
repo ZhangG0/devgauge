@@ -39,7 +39,7 @@ The optional benchmark sends one fixed synthetic prompt in a temporary Codex ses
 
 ### Optional GitHub Copilot limits
 
-In **AI Performance → GitHub Copilot → Configure**, choose Node.js, the installed official SDK package folder containing `package.json`, and your official Copilot CLI executable. **Refresh Limits** uses the SDK's read-only account quota method with the CLI's existing authorization. It starts a short-lived local SDK process, without installing software or starting a Copilot session. A configured Copilot quota is displayed separately from Codex. [GitHub Copilot SDK usage and billing](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing)
+In **AI Performance → GitHub Copilot → Configure**, choose Node.js, the installed official SDK package folder containing `package.json`, and your official Copilot CLI executable. **Refresh Limits** uses the SDK's read-only account quota method with the CLI's existing authorization. It starts a short-lived local SDK process, without installing software or starting a Copilot session. Copilot quota is displayed separately from Codex. If the service returns no quota buckets for the current authorization, the app reports that state. [GitHub Copilot SDK usage and billing](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing)
 
 ## Monitor more than one Mac
 
@@ -49,7 +49,7 @@ In **AI Performance → GitHub Copilot → Configure**, choose Node.js, the inst
 
 Each installation writes one replaceable snapshot under `MacMonitor-Devices/`. The app attempts an update about every two minutes while sharing is active. Snapshots show current, stale or offline based on their age. A recent snapshot may have no hardware data if the source Mac stopped sampling. Check the hardware-sample time and the snapshot time separately.
 
-Usage stays grouped by device. A copied rollout can still appear on both source Macs. Account quotas stay local. **Hide** removes a row from the current Mac's display. **Stop Sharing** can keep or remove this Mac's snapshot. To remove an old installation's snapshot from the folder, stop that installation from sharing first. Your sync provider controls propagation and any version history.
+Usage stays grouped by device. A copied rollout can still appear on both source Macs. Account quotas stay local. **Hide** removes a row from this Mac’s display. **Remove Snapshot** deletes the selected device’s snapshots from the folder after confirmation. The device may publish again if sharing is still on. When conflict copies are available, the Dashboard displays the newest valid snapshot for that installation. **Stop Sharing** can keep or remove this Mac's snapshot. To remove an old installation's snapshot from the folder, stop that installation from sharing first. Your sync provider controls propagation and any version history.
 
 ## Local usage and recovery
 
