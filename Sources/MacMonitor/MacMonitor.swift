@@ -359,6 +359,7 @@ struct Panel: View {
         panel.contentViewController = host
         panel.contentSize = host.view.fittingSize
         self.panel = panel
+        NSApp.activate(ignoringOtherApps: true)
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         model.restoreBenchmarks()
         Task { await model.refreshUsage() }
