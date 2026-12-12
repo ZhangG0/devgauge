@@ -5,6 +5,13 @@ import Darwin
 import MonitorCore
 
 @MainActor final class Model: ObservableObject {
+    let group = DeviceGroup()
+    private var usageDay: String?
+    var currentUsage: UsageSummary? {
+        guard !usageError, usageDay == Ledger.day(Date()), let lastUsageRefresh,
+              lastUsageRefresh.duration(to: .now) < .seconds(90) else { return nil }
+        return usage
+    }
     @Published var hardware: Hardware?
     @Published var traffic: Traffic?
     private var trafficSampler = TrafficSampler()
@@ -30,7 +37,7 @@ import MonitorCore
     private var history: [NetworkResult] = []
     private var historyExpiry: Task<Void, Never>?
     private let retention: TimeInterval = 7 * 86_400
-    private var hardwareBusy = false
+    private var lastUsageRefresh: ContinuousClock.Instant?
     func stopSampling() {
         trafficSampler = TrafficSampler()
         traffic = nil
@@ -39,11 +46,24 @@ import MonitorCore
         thermal = ""
     }
 
-    func refreshHardware() async {
-        guard !hardwareBusy else { return }; hardwareBusy = true; defer { hardwareBusy = false }
-        let data = try? await Collectors.hardware()
-        guard !Task.isCancelled else { return }
-        hardware = data; hardwareError = data == nil
+    func sampleHardware() async {
+        while !Task.isCancelled {
+            do {
+                for try await sample in Collectors.hardwareStream() {
+                    guard !Task.isCancelled else { return }
+                    hardware = sample
+                    hardwareError = false
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                hardware = nil
+                hardwareError = true
+            }
+            try? await Task.sleep(for: .seconds(5))
+        }
+    }
+
+    func refreshLocalMetrics() {
         traffic = trafficSampler.sample()
         let home = FileManager.default.homeDirectoryForCurrentUser
         if let r = try? home.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey]), let available = r.volumeAvailableCapacity, let total = r.volumeTotalCapacity {
@@ -172,20 +192,27 @@ import MonitorCore
     }
 
     func refreshUsage() async {
+        if let lastUsageRefresh, lastUsageRefresh.duration(to: .now) < .seconds(30) { return }
         guard !usageBusy else { return }; usageBusy = true; usageError = false; defer { usageBusy = false }
         let result = await Task.detached(priority: .utility) { () -> UsageSummary? in
             guard let binary = Bundle.main.executableURL?.path,
                   let data = try? ProcessRunner.run(binary, ["--import-usage"], timeout: 240) else { return nil }
             return try? JSONDecoder().decode(UsageSummary.self, from: data)
         }.value
-        if let result { usage = result } else { usageError = true }
+        if let result {
+            usage = result
+            usageDay = Ledger.day(Date())
+            lastUsageRefresh = .now
+        } else {
+            usageError = true
+        }
     }
 }
 
 struct Panel: View {
     @ObservedObject var model: Model
     @AppStorage("usageScope") private var scope = 0
-    @State private var expanded = false
+    @AppStorage("usageExpanded") private var expanded = false
     @State private var copiedDeviceCode = false
     private func number(_ value: Double?, _ unit: String = "", digits: Int = 0) -> String { guard let value, value.isFinite else { return "—" }; return String(format: "%.*f", digits, value) + unit }
     private func tokens(_ n: Int64) -> String { n >= 1_000_000 ? String(format: "%.2fM", Double(n)/1e6) : n >= 1000 ? String(format: "%.1fK", Double(n)/1000) : String(n) }
@@ -269,19 +296,37 @@ struct Panel: View {
             }
             if let error = model.codexLoginError { Text(error).font(.caption).foregroundStyle(.orange) }
             HStack {
-                value("生成速度", number(model.codex?.tokensPerSecond, " Token/s", digits: 1))
+                value("估算生成速度", number(model.codex?.tokensPerSecond, " Token/s", digits: 1))
                 value("首 Token 延迟", number(model.codex?.firstVisibleTokenMilliseconds, " ms"), trailing: true)
             }
+            if let result = model.codex {
+                Text("\(result.model ?? "未知模型") · \(number(result.durationSeconds, " s", digits: 1)) · \(result.date.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
             if let error = model.codexError { Text(error).font(.caption).foregroundStyle(.orange) }
+            if model.codexSignedIn { QuotaView(model: model) }
             Picker("用量范围", selection: $scope) { Text("今日").tag(0); Text("7 天").tag(1); Text("累计").tag(2) }.pickerStyle(.segmented).labelsHidden()
             line("任务成功率", totals?.completionRate.map { String(format: "%.1f%%", $0*100) } ?? "—")
             if let u = totals, u.unknown > 0 { Text("\(u.unknown) 个结束事件状态不明，未计入成功率").font(.caption2).foregroundStyle(.secondary) }
             Button { expanded.toggle() } label: { HStack { Text("Token 消耗").foregroundStyle(.secondary); Spacer(); Text(totals.map { tokens($0.total) } ?? "—").monospacedDigit(); Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2) } }.buttonStyle(.plain)
-            if expanded, let u = totals { line("输入", tokens(u.input)); line("其中缓存", tokens(u.cached)); line("输出", tokens(u.output)); line("其中推理", tokens(u.reasoning)) }
+            if expanded, let u = totals, let summary = model.usage {
+                line("输入 / 其中缓存", "\(tokens(u.input)) / \(tokens(u.cached))")
+                line("输出 / 其中推理", "\(tokens(u.output)) / \(tokens(u.reasoning))")
+                line("缓存命中率", u.input > 0 ? number(100 * Double(u.cached) / Double(u.input), "%", digits: 1) : "—")
+                UsageTrend(daily: summary.daily)
+            }
+            if model.usage?.restored == true {
+                Text("已从本机备份恢复用量").font(.caption).foregroundStyle(.secondary)
+            }
+            if let count = model.usage?.conflicts, count > 0 {
+                Text("\(count) 个日志已改写，无法确认会话，已暂停导入这些文件。").font(.caption).foregroundStyle(.orange)
+            }
             if model.usageBusy { Text("正在读取本机用量…").font(.caption2).foregroundStyle(.secondary) }
             if model.usageError { Text("本机日志读取失败或不存在").font(.caption2).foregroundStyle(.orange) }
             Text("本机日志 · UTC 日界 · 部分覆盖").font(.caption2).foregroundStyle(.secondary)
             if let l = model.usage, l.skippedRecords > 0 { Text("已跳过 \(l.skippedRecords) 条不明确或不支持的记录").font(.caption2).foregroundStyle(.secondary) }
+            Divider()
+            DevicesView(group: model.group, model: model)
         }.padding(14).frame(width: 350)
             .onChange(of: model.codexDeviceCode?.userCode) {
                 copiedDeviceCode = false
@@ -300,7 +345,9 @@ struct Panel: View {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let model = Model()
     private var panel: NSPopover?
+    private var usageRefresh: Task<Void, Never>?
     private var sampling: Task<Void, Never>?
+    private var localMetrics: Task<Void, Never>?
     private var statusMenuMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -319,6 +366,7 @@ struct Panel: View {
             return nil
         }
         model.restoreBenchmarks()
+        model.group.start(model)
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(suspendPanel(_:)),
                               name: NSWorkspace.screensDidSleepNotification, object: nil)
@@ -328,6 +376,10 @@ struct Panel: View {
 
     func applicationWillTerminate(_ notification: Notification) {
         if let statusMenuMonitor { NSEvent.removeMonitor(statusMenuMonitor) }
+        usageRefresh?.cancel()
+        usageRefresh = nil
+        localMetrics?.cancel()
+        localMetrics = nil
         sampling?.cancel()
         model.cancelCodexLogin()
     }
@@ -354,7 +406,11 @@ struct Panel: View {
         let panel = NSPopover()
         panel.behavior = .transient
         panel.delegate = self
-        let host = NSHostingController(rootView: Panel(model: model))
+        let limit = max(300, (button.window?.screen?.visibleFrame.height ?? 800) - 40)
+        let host = NSHostingController(rootView: ViewThatFits(in: .vertical) {
+            Panel(model: model)
+            ScrollView { Panel(model: model) }.frame(height: limit)
+        }.frame(width: 350).frame(maxHeight: limit))
         host.sizingOptions = [.preferredContentSize]
         panel.contentViewController = host
         panel.contentSize = host.view.fittingSize
@@ -362,17 +418,30 @@ struct Panel: View {
         NSApp.activate(ignoringOtherApps: true)
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         model.restoreBenchmarks()
-        Task { await model.refreshUsage() }
-        Task { await model.refreshCodexAccount() }
-        sampling = Task {
+        usageRefresh = Task {
             while !Task.isCancelled {
-                await model.refreshHardware()
-                try? await Task.sleep(for: .milliseconds(350))
+                await model.refreshUsage()
+                if let folder = model.group.folder, !Task.isCancelled {
+                    await model.group.exchange(model, folder: folder)
+                }
+                try? await Task.sleep(for: .seconds(30))
             }
         }
+        Task { await model.refreshCodexAccount() }
+        localMetrics = Task {
+            while !Task.isCancelled {
+                model.refreshLocalMetrics()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        sampling = Task { await model.sampleHardware() }
     }
 
     func popoverDidClose(_ notification: Notification) {
+        usageRefresh?.cancel()
+        usageRefresh = nil
+        localMetrics?.cancel()
+        localMetrics = nil
         sampling?.cancel()
         sampling = nil
         panel?.contentViewController = nil
