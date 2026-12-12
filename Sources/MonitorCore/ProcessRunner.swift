@@ -80,24 +80,54 @@ final class ProcessCancellation: @unchecked Sendable {
 
 /// Keep these collectors usable without loading SwiftUI.
 public enum Collectors {
-    public static func hardware() async throws -> Hardware {
-        let cancellation = ProcessCancellation()
-        return try await withTaskCancellationHandler {
-            try await Task.detached(priority: .utility) {
-                try sampleHardware(cancellation: cancellation)
-            }.value
-        } onCancel: {
-            cancellation.cancel()
+    public static func hardwareStream() -> AsyncThrowingStream<Hardware, Error> {
+        AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { stream in
+            let cancellation = ProcessCancellation()
+            stream.onTermination = { _ in cancellation.cancel() }
+            DispatchQueue.global(qos: .utility).async {
+                do {
+                    try streamHardware(cancellation: cancellation) { stream.yield($0) }
+                    stream.finish()
+                } catch {
+                    stream.finish(throwing: error)
+                }
+            }
         }
     }
 
-    private static func sampleHardware(cancellation: ProcessCancellation) throws -> Hardware {
+    private static func streamHardware(cancellation: ProcessCancellation, receive: (Hardware) -> Void) throws {
         let paths = ["/opt/homebrew/bin/macmon", "/usr/local/bin/macmon"]
         guard let executable = paths.first(where: FileManager.default.isExecutableFile(atPath:)) else {
             throw CocoaError(.fileNoSuchFile)
         }
-        let output = try ProcessRunner.run(executable, ["pipe", "-s", "1", "-i", "1000"], timeout: 4, cancellation: cancellation)
-        return try JSONDecoder().decode(Hardware.self, from: output)
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["pipe", "-s", "0", "-i", "1000"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.environment = ProcessRunner.environment
+        try cancellation.start(process)
+        let deadline = ProcessRunner.watchdog(process, after: 5)
+        defer {
+            deadline.cancel()
+            ProcessRunner.stop(process)
+            process.waitUntilExit()
+        }
+        var pending = Data()
+        while true {
+            let bytes = pipe.fileHandleForReading.availableData
+            guard !bytes.isEmpty else { throw CocoaError(.fileReadUnknown) }
+            pending.append(bytes)
+            guard pending.count <= 1_048_576 else { throw CocoaError(.fileReadTooLarge) }
+            while let end = pending.firstIndex(of: 10) {
+                let sample = try JSONDecoder().decode(Hardware.self, from: pending.prefix(upTo: end))
+                pending.removeSubrange(...end)
+                deadline.schedule(deadline: .now() + 5)
+                receive(sample)
+            }
+        }
     }
 
     public static func network() async throws -> NetworkResult {

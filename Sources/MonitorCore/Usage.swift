@@ -1,8 +1,6 @@
 import Foundation
 import CoreFoundation
-#if canImport(CryptoKit)
 import CryptoKit
-#endif
 #if canImport(Darwin)
 import Darwin
 #else
@@ -36,18 +34,23 @@ public struct Usage: Codable, Equatable, Sendable {
     }
 }
 
-public struct Cursor: Codable, Sendable {
+public struct Cursor: Equatable, Codable, Sendable {
     var offset: UInt64 = 0
     var cumulative: Usage?
     var forked = false
+    var fingerprint: Data?
+    var sessionHash: Data?
+    var modified: Date?
+    var conflict: Bool?
     var turnOpen = false
     var terminalError: Bool?
 }
 
 /// Numeric daily totals and import checkpoints only. UTC day boundaries are stable across travel.
-public struct Ledger: Codable, Sendable {
+public struct Ledger: Equatable, Codable, Sendable {
     public var version = 1
     public private(set) var days: [String: Usage] = [:]
+    public var conflicts: Int { cursors.values.filter { $0.conflict == true }.count }
     private var cursors: [String: Cursor] = [:]
     public private(set) var skippedRecords = 0
     public init() {}
@@ -141,20 +144,64 @@ public struct Ledger: Codable, Sendable {
         }
         days[key, default: Usage()].add(u)
     }
-    /// Read only complete lines. Fixed-size chunks; very large lines are discarded without retaining their contents.
+    // Compare both ends of the committed prefix, never the incomplete trailing line.
+    private func fingerprint(_ handle: FileHandle, offset: UInt64) throws -> Data {
+        let count = min(512, Int(clamping: offset))
+        var sample = Data()
+        for position in [0, offset - UInt64(count)] {
+            try handle.seek(toOffset: position)
+            guard let bytes = try handle.read(upToCount: count), bytes.count == count else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            sample.append(bytes)
+        }
+        return Data(SHA256.hash(data: sample))
+    }
+
+    private func sessionHash(_ handle: FileHandle) throws -> Data? {
+        try handle.seek(toOffset: 0)
+        guard let bytes = try handle.read(upToCount: 65_536), let end = bytes.firstIndex(of: 10),
+              let meta = try? JSONSerialization.jsonObject(with: bytes.prefix(upTo: end)) as? [String: Any],
+              meta["type"] as? String == "session_meta",
+              let payload = meta["payload"] as? [String: Any],
+              let id = payload["id"] as? String, !id.isEmpty else { return nil }
+        return Data(SHA256.hash(data: Data(id.utf8)))
+    }
+
     public mutating func ingest(_ url: URL) throws {
+        try ingest(url, metadata: nil)
+    }
+
+    mutating func ingest(_ url: URL, metadata: URLResourceValues?) throws {
         let filename = url.lastPathComponent
         guard filename.hasPrefix("rollout-"), url.pathExtension == "jsonl" else { return }
+        var key = Data(SHA256.hash(data: Data(filename.utf8)).prefix(16)).base64EncodedString()
+        var cursor = cursors[key] ?? cursors[filename] ?? Cursor()
+        if let metadata, let modified = metadata.contentModificationDate,
+           modified == cursor.modified, metadata.fileSize == Int(exactly: cursor.offset),
+           cursor.fingerprint != nil, cursor.conflict != true { return }
+
         let file = try LocalStore.openPrivateRegularFile(url)
         defer { try? file.handle.close() }
-
-        #if canImport(CryptoKit)
-        let key = Data(SHA256.hash(data: Data(filename.utf8)).prefix(16)).base64EncodedString()
-        #else
-        let key = filename
-        #endif
-        var cursor = cursors[key] ?? cursors[filename] ?? Cursor()
-        guard file.size >= cursor.offset else { return }
+        // Keep separate checkpoints if two distinct sessions share a filename.
+        if let previous = cursor.sessionHash, let current = try sessionHash(file.handle), previous != current {
+            key += "." + current.base64EncodedString()
+            cursor = cursors[key] ?? Cursor()
+        }
+        if cursor.offset > 0 {
+            let shorter = file.size < cursor.offset
+            let changed = try !shorter && cursor.fingerprint != nil &&
+                fingerprint(file.handle, offset: cursor.offset) != cursor.fingerprint
+            if shorter || changed {
+                cursor.conflict = true
+                cursors[key] = cursor
+                return
+            }
+        }
+        cursor.conflict = nil
+        cursor.modified = metadata?.contentModificationDate
+        if cursor.sessionHash == nil, file.size > 0 { cursor.sessionHash = try sessionHash(file.handle) }
+        let initialOffset = cursor.offset
         if file.size > cursor.offset {
             try file.handle.seek(toOffset: cursor.offset)
             var pending = Data()
@@ -205,6 +252,9 @@ public struct Ledger: Codable, Sendable {
                 consumeChunk()
                 #endif
             }
+        }
+        if cursor.offset > 0, cursor.offset != initialOffset || cursor.fingerprint == nil {
+            cursor.fingerprint = try fingerprint(file.handle, offset: cursor.offset)
         }
         if key != filename { cursors.removeValue(forKey: filename) }
         cursors[key] = cursor
@@ -266,16 +316,42 @@ public enum LocalStore {
             throw CocoaError(.fileWriteNoPermission)
         }
         let location = folder.appendingPathComponent("usage.json")
-        var ledger = try load(Ledger.self, from: location) ?? Ledger()
-        guard ledger.version == 1 else { throw CocoaError(.fileReadCorruptFile) }
-        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
-        let values = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        guard values.isDirectory == true, values.isSymbolicLink != true else {
-            throw CocoaError(.fileReadNoPermission)
+        return try updateLedger(at: location) { ledger in
+            let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+            let values = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values.isDirectory == true, values.isSymbolicLink != true else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            try importUsage(root: root, ledger: &ledger)
         }
-        try importUsage(root: root, ledger: &ledger)
-        try save(ledger, to: location)
-        return UsageSummary(ledger)
+    }
+
+    static func updateLedger(at location: URL, update: (inout Ledger) throws -> Void) throws -> UsageSummary {
+        let backup = location.deletingLastPathComponent().appendingPathComponent("usage-backup.json")
+        var original: Ledger?
+        var restored = false
+        do {
+            original = try load(Ledger.self, from: location)
+        } catch is DecodingError {
+            guard let copy = try load(Ledger.self, from: backup) else { throw CocoaError(.fileReadCorruptFile) }
+            original = copy
+            restored = true
+        }
+        if original == nil, let copy = try load(Ledger.self, from: backup) {
+            original = copy
+            restored = true
+        }
+        var ledger = original ?? Ledger()
+        guard ledger.version == 1 else { throw CocoaError(.fileReadCorruptFile) }
+        try update(&ledger)
+        if restored || ledger != original {
+            try save(ledger, to: location)
+        }
+        let summary = UsageSummary(ledger, restored: restored)
+        if ledger != original || !FileManager.default.fileExists(atPath: backup.path) {
+            try save(ledger, to: backup)
+        }
+        return summary
     }
 
     public static func importUsage(root: URL, ledger: inout Ledger) throws {
@@ -283,12 +359,14 @@ public enum LocalStore {
             let base = root.appendingPathComponent(sub, isDirectory: true)
             guard FileManager.default.fileExists(atPath: base.path) else { continue }
             guard try base.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { continue }
-            guard let files = FileManager.default.enumerator(at: base, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+            let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+            guard let files = FileManager.default.enumerator(at: base, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
             for case let url as URL in files {
-                if try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true { files.skipDescendants(); continue }
+                let metadata = try url.resourceValues(forKeys: keys)
+                if metadata.isSymbolicLink == true { files.skipDescendants(); continue }
                 if url.pathExtension == "jsonl", url.lastPathComponent.hasPrefix("rollout-") {
                     do {
-                        try ledger.ingest(url)
+                        try ledger.ingest(url, metadata: metadata)
                     } catch let error as POSIXError where error.code == .ENOENT {
                         // Codex can move an active rollout to the archive while enumeration is in progress.
                         continue
@@ -309,7 +387,16 @@ public struct UsageSummary: Codable, Sendable {
     public let chatGPTSource: UsageSource?
     public let workSource: UsageSource?
 
-    public init(_ ledger: Ledger, now: Date = Date()) {
+    public let daily: [Int64]
+    public let conflicts: Int
+    public let restored: Bool
+
+    public init(_ ledger: Ledger, now: Date = Date(), restored: Bool = false) {
+        self.restored = restored
+        conflicts = ledger.conflicts
+        daily = (0..<30).reversed().map { ago in
+            ledger.days[Ledger.day(now.addingTimeInterval(-Double(ago) * 86_400))]?.total ?? 0
+        }
         today = ledger.summary(from: Ledger.day(now), through: Ledger.day(now))
         week = ledger.summary(from: Ledger.day(now.addingTimeInterval(-6 * 86_400)), through: Ledger.day(now))
         all = ledger.summary()

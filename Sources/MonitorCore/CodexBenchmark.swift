@@ -8,6 +8,8 @@ public struct CodexResult: Codable, Sendable {
     public let firstVisibleTokenMilliseconds: Double
     public let visibleOutputTokens: Int
     public let totalModelTokens: Int?
+    public let model: String?
+    public let durationSeconds: Double?
 }
 
 public enum CodexBenchmarkError: Error {
@@ -244,7 +246,9 @@ public enum CodexBenchmark {
                 }
                 return CodexResult(date: Date(), tokensPerSecond: Double(visibleTokens) / (last - first),
                                    firstVisibleTokenMilliseconds: (first - started) * 1000,
-                                   visibleOutputTokens: visibleTokens, totalModelTokens: totalModelTokens)
+                                   visibleOutputTokens: visibleTokens, totalModelTokens: totalModelTokens,
+                                   model: start["model"] as? String,
+                                   durationSeconds: ProcessInfo.processInfo.systemUptime - started)
             default: break
             }
         }
@@ -299,6 +303,41 @@ private final class RPC {
             let chunk = output.availableData
             guard !chunk.isEmpty else { return nil }
             pending.append(chunk)
+        }
+    }
+}
+#endif
+
+#if os(macOS)
+public struct CodexQuota: QuotaProvider {
+    public init() {}
+    public func readQuota() throws -> [QuotaWindow] { try CodexBenchmark.quota() }
+
+    static func parse(_ response: [String: Any]) throws -> [QuotaWindow] {
+        let buckets = response["rateLimitsByLimitId"] as? [String: Any]
+        guard let limits = (buckets?["codex"] ?? response["rateLimits"]) as? [String: Any] else {
+            throw CodexBenchmarkError.incomplete
+        }
+        let windows = ["primary", "secondary"].compactMap { key -> QuotaWindow? in
+            guard let value = limits[key] as? [String: Any],
+                  let data = try? JSONSerialization.data(withJSONObject: value),
+                  let window = try? JSONDecoder().decode(QuotaWindow.self, from: data),
+                  window.usedPercent >= 0, (window.windowDurationMins ?? 1) > 0 else { return nil }
+            return window
+        }
+        guard !windows.isEmpty else { throw CodexBenchmarkError.incomplete }
+        return windows
+    }
+}
+
+extension CodexBenchmark {
+    fileprivate static func quota() throws -> [QuotaWindow] {
+        try withServer(timeout: 18) { rpc in
+            guard isChatGPTAccount(try rpc.call("account/read", id: 3, params: ["refreshToken": false])) else {
+                throw CodexBenchmarkError.subscriptionRequired
+            }
+            let result = try rpc.call("account/rateLimits/read", id: 4, params: ["excludeResetCreditDetails": true])
+            return try CodexQuota.parse(result)
         }
     }
 }
