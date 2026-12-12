@@ -6,7 +6,17 @@ import MonitorCore
     @Published private(set) var devices: [DeviceSnapshot] = []
     @Published private(set) var folder: URL?
     @Published private(set) var error = false
+    @Published var name: String {
+        didSet { UserDefaults.standard.set(name, forKey: "deviceName") }
+    }
+    @Published var deviceType: String {
+        didSet { UserDefaults.standard.set(deviceType, forKey: "deviceType") }
+    }
+    @Published private(set) var hidden: Set<UUID>
     private var task: Task<Void, Never>?
+    private var pending: Task<Void, Never>?
+    private var revision = UUID()
+    private var suspended = false
     let id: UUID
 
     init() {
@@ -14,43 +24,104 @@ import MonitorCore
         id = defaults.string(forKey: "deviceID").flatMap(UUID.init(uuidString:)) ?? UUID()
         defaults.set(id.uuidString, forKey: "deviceID")
         folder = defaults.url(forKey: "sharedFolder")
+        name = defaults.string(forKey: "deviceName") ?? ""
+        deviceType = defaults.string(forKey: "deviceType") ?? "Mac"
+        hidden = Set((defaults.stringArray(forKey: "hiddenDevices") ?? []).compactMap(UUID.init(uuidString:)))
     }
 
-    func configure(_ url: URL?, model: Model) {
-        task?.cancel()
+    func configure(_ url: URL?, model: Model, removeLocalSnapshot: Bool = false) {
+        let previousFolder = folder
+        stop()
         devices = []
         error = false
         folder = url
-        UserDefaults.standard.set(url, forKey: "sharedFolder")
+        if let url { UserDefaults.standard.set(url, forKey: "sharedFolder") }
+        else { UserDefaults.standard.removeObject(forKey: "sharedFolder") }
+        if removeLocalSnapshot, let previousFolder {
+            let deviceID = id
+            let preceding = pending
+            let configuredRevision = revision
+            pending = Task { [weak self] in
+                await preceding?.value
+                do {
+                    try await Task.detached(priority: .utility) {
+                        try DeviceSnapshot.removeSnapshot(of: deviceID, in: previousFolder)
+                    }.value
+                } catch {
+                    guard self?.revision == configuredRevision else { return }
+                    self?.error = true
+                }
+            }
+        }
         start(model)
     }
 
+    func stop() {
+        task?.cancel()
+        task = nil
+        revision = UUID()
+    }
+
+    func suspend(_ value: Bool, model: Model) {
+        suspended = value
+        if value { stop() } else { start(model) }
+    }
+
     func start(_ model: Model) {
-        guard let folder else { return }
-        task = Task { [weak model] in
+        guard folder != nil, task == nil, !suspended else { return }
+        task = Task { [weak self, weak model] in
             while !Task.isCancelled {
                 guard let model else { return }
                 await model.refreshUsage()
                 guard !Task.isCancelled else { return }
-                await exchange(model, folder: folder)
-                try? await Task.sleep(for: .seconds(300))
+                await self?.exchange(model)
+                try? await Task.sleep(for: .seconds(120))
             }
         }
     }
 
-    private var syncing = false
-    func exchange(_ model: Model, folder: URL) async {
-        guard !syncing, self.folder == folder else { return }
-        syncing = true
-        defer { syncing = false }
-        let sample = DeviceSnapshot(id: id, usage: model.currentUsage, hardware: model.hardware, traffic: model.traffic)
-        do {
-            let results = try await Task.detached(priority: .utility) { try sample.exchange(in: folder) }.value
-            guard self.folder == folder else { return }
-            devices = results
-            error = false
-        } catch {
-            if self.folder == folder { self.error = true }
+    func exchange(_ model: Model) async {
+        guard let folder, !suspended else { return }
+        let revision = self.revision
+        let preceding = pending
+        let prepared = model.deviceSnapshot(id: id, name: name, type: deviceType)
+        let operation = Task { [weak self] in
+            await preceding?.value
+            guard self?.revision == revision else { return }
+            do {
+                let results = try await Task.detached(priority: .utility) { try prepared.exchange(in: folder) }.value
+                guard self?.revision == revision else { return }
+                self?.devices = results
+                self?.error = false
+            } catch {
+                guard self?.revision == revision else { return }
+                self?.error = true
+            }
+        }
+        pending = operation
+        await operation.value
+    }
+
+    func hide(_ device: UUID) {
+        hidden.insert(device)
+        UserDefaults.standard.set(hidden.map(\.uuidString), forKey: "hiddenDevices")
+    }
+
+    func showAll() {
+        hidden = []
+        UserDefaults.standard.removeObject(forKey: "hiddenDevices")
+    }
+
+    func chooseFolder(model: Model) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = String(localized: "Enable Sharing")
+        panel.message = String(localized: "Choose a private folder shared by your Macs. People with access can see the device alias, hardware readings and Token totals.")
+        panel.begin { [weak self, weak model] response in
+            if response == .OK, let url = panel.url, let model { self?.configure(url, model: model) }
         }
     }
 }
@@ -58,110 +129,150 @@ import MonitorCore
 struct DevicesView: View {
     @ObservedObject var group: DeviceGroup
     @ObservedObject var model: Model
-    @AppStorage("showDevices") private var expanded = false
+    @State private var showStop = false
 
-    private func choose() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "启用多机同步"
-        panel.message = "请选择各台 Mac 共用的私人同步目录。能访问目录的人可看到设备代号、用量、硬件与网速快照。"
-        panel.begin { response in
-            if response == .OK, let url = panel.url { group.configure(url, model: model) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                if group.folder != nil {
+                    Button("Refresh") { Task { await group.exchange(model) } }
+                    Button("Stop Sharing…") { showStop = true }
+                } else {
+                    Button("Choose Shared Folder…") { group.chooseFolder(model: model) }
+                }
+                if !group.hidden.isEmpty { Button("Show Hidden Devices") { group.showAll() } }
+            }
+            .confirmationDialog("Stop sharing this Mac?", isPresented: $showStop) {
+                Button("Stop and Remove My Snapshot", role: .destructive) {
+                    group.configure(nil, model: model, removeLocalSnapshot: true)
+                }
+                Button("Stop and Keep My Snapshot") { group.configure(nil, model: model) }
+            }
+            if group.error {
+                Label("The last sync operation failed. Check the folder and its permissions.", systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.secondary)
+            }
+            if group.folder == nil {
+                Text("Use the same private iCloud Drive folder on each Mac. Sharing is off.")
+                    .foregroundStyle(.secondary)
+            } else {
+                TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                    let visible = group.devices.filter { !group.hidden.contains($0.id) }
+                    if visible.isEmpty {
+                        Text("Waiting for device snapshots…").foregroundStyle(.secondary)
+                    }
+                    ForEach(visible) { device in
+                        deviceRow(device, now: timeline.date)
+                        Divider()
+                    }
+                }
+                Text("Usage is shown per Mac. A copied Codex session may appear on more than one device.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 
-    var body: some View {
-        DisclosureGroup("多台 Mac", isExpanded: $expanded) {
-            VStack(alignment: .leading, spacing: 6) {
-                if let folder = group.folder {
-                    HStack {
-                        Text("本机 " + String(group.id.uuidString.prefix(6)))
-                        Spacer()
-                        Button("刷新") { Task { await group.exchange(model, folder: folder) } }
-                        Button("停止同步") { group.configure(nil, model: model) }
-                    }
-                    if group.error { Text("无法同步，请检查目录权限和连接").foregroundStyle(.orange) }
-                    let now = Date()
-                    let total = DeviceSnapshot.todayTotal(group.devices, at: now)
-                    Text("今日合计 · UTC  " + (total.map { $0.formatted() } ?? "—"))
-                        .fontWeight(.medium)
-                    ForEach(group.devices) { device in
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                Text(String(device.id.uuidString.prefix(6))).monospaced()
-                                Text(device.date, style: .relative)
-                                if device.stale(at: now) { Text("已过期").foregroundStyle(.orange) }
-                                Spacer()
-                                Text((device.today.map { $0.formatted() } ?? "—") + " Token")
-                            }
-                            if let cpu = device.cpu, let gpu = device.gpu, let ram = device.ramGiB {
-                                Text(String(format: "CPU %.0f%%   GPU %.0f%%   RAM %.1f GiB", cpu*100, gpu*100, ram))
-                            }
-                            if let down = device.download, let up = device.upload {
-                                Text(String(format: "↓ %.0f   ↑ %.0f KiB/s", down/1024, up/1024))
-                            }
-                        }
-                    }
-                    Text("仅合计当日 10 分钟内更新的设备。跨机复制的日志可能重复计算。停止同步会保留已有快照。")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("每台 Mac 选择同一个私人同步目录。每 5 分钟共享用量，面板打开时附带硬件与流量。不会共享对话或账号。")
-                    Button("选择共享目录…", action: choose)
+    private func deviceRow(_ device: DeviceSnapshot, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label(device.displayName, systemImage: device.deviceType == "MacBook" ? "laptopcomputer" : "desktopcomputer")
+                    .font(.headline)
+                if device.id == group.id { Text("This Mac").foregroundStyle(.secondary) }
+                Spacer()
+                if device.id != group.id {
+                    Button("Hide") { group.hide(device.id) }.buttonStyle(.borderless)
                 }
-            }.font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                Text(String(device.id.uuidString.prefix(8))).monospaced()
+                if let type = device.deviceType { Text(type) }
+                switch device.status(at: now) {
+                case .current: Label("Online", systemImage: "checkmark.circle")
+                case .stale: Label("Stale", systemImage: "clock")
+                case .offline: Label("Offline", systemImage: "minus.circle")
+                }
+                Text(device.date, style: .relative)
+            }.font(.caption).foregroundStyle(.secondary)
+            Text("Token · Today \(token(device.today)) · 7 days \(token(device.week)) · 30 days \(token(device.month))")
+                .monospacedDigit()
+            if device.hasHardware {
+                Text("CPU \(percent(device.cpu)) · GPU \(percent(device.gpu)) · RAM \(device.ramGiB?.formatted(.number.precision(.fractionLength(1))) ?? "—") GiB")
+                    .monospacedDigit()
+            }
+            if let available = device.availableDiskBytes {
+                Text("Disk available \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file))")
+            }
+            if let up = device.upload, let down = device.download {
+                Text("↓ \(traffic(down))   ↑ \(traffic(up))").monospacedDigit()
+            }
+            if let sampled = device.sampledAt {
+                Text("Hardware sampled \(sampled, style: .relative)").foregroundStyle(.secondary)
+            } else {
+                Text(device.collecting == true ? "Waiting for hardware" : "Hardware collection paused")
+                    .foregroundStyle(.secondary)
+            }
         }
+    }
+
+    private func token(_ value: Int64?) -> String { value?.formatted() ?? "—" }
+    private func percent(_ value: Double?) -> String {
+        value?.formatted(.percent.precision(.fractionLength(0))) ?? "—"
+    }
+    private func traffic(_ value: Double) -> String {
+        "\((value / 1024).formatted(.number.precision(.fractionLength(0)))) KiB/s"
     }
 }
 
 struct QuotaView: View {
     @ObservedObject var model: Model
-    @State private var windows: [QuotaWindow] = []
-    @State private var checked: Date?
-    @State private var busy = false
-    @State private var failed = false
 
     private func duration(_ minutes: Int?) -> String {
-        guard let n = minutes else { return "窗口" }
-        if n % 1440 == 0 { return "\(n / 1440) 天" }
-        if n % 60 == 0 { return "\(n / 60) 小时" }
-        return "\(n) 分钟"
+        guard let minutes else { return String(localized: "Window") }
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.day, .hour, .minute]
+        formatter.unitsStyle = .short
+        return formatter.string(from: Double(minutes) * 60) ?? String(localized: "Window")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Codex 订阅额度").foregroundStyle(.secondary)
+                Text("Codex subscription").font(.headline)
                 Spacer()
-                if let checked { Text(checked, style: .time).foregroundStyle(.secondary) }
-                Button(busy ? "查询中…" : "查询额度") {
-                    busy = true
-                    failed = false
-                    windows = []
-                    checked = nil
-                    Task {
-                        defer { busy = false }
-                        do {
-                            windows = try await Task.detached(priority: .utility) { try CodexQuota().readQuota() }.value
-                            checked = Date()
-                        } catch { failed = true }
-                    }
-                }.disabled(busy || model.codexRunning || model.codexChecking)
+                Button(model.quotaBusy ? "Checking…" : "Refresh Limits") { Task { await model.refreshQuota() } }
+                    .disabled(model.quotaBusy || model.codexRunning || model.codexChecking || model.codexSigningIn)
             }
-            if failed { Text("无法获取额度，请检查登录状态或稍后重试").foregroundStyle(.orange) }
-            ForEach(windows.indices, id: \.self) { index in
-                let window = windows[index]
-                HStack {
-                    Text("\(duration(window.windowDurationMins)) 剩余 \(window.remaining)%")
-                    Spacer()
-                    if let reset = window.reset {
-                        Text(reset.formatted(date: .abbreviated, time: .shortened) + " 重置")
-                            .foregroundStyle(.secondary)
+            if model.quotaError {
+                Label("Could not refresh limits. Check sign-in and retry.", systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.secondary)
+            }
+            if let overview = model.quota {
+                if let plan = overview.plan { Text("Plan: \(plan)") }
+                Text("Last checked \(overview.fetchedAt, format: .dateTime.month().day().hour().minute())")
+                    .foregroundStyle(.secondary)
+                ForEach(overview.buckets) { bucket in
+                    Text(bucket.label ?? bucket.id).fontWeight(.medium)
+                    ForEach(bucket.windows) { window in
+                        LabeledContent {
+                            VStack(alignment: .trailing) {
+                                let used = (window.usedPercent / 100).formatted(.percent.precision(.fractionLength(0...1)))
+                                let left = (window.remaining / 100).formatted(.percent.precision(.fractionLength(0...1)))
+                                Text("\(used) used · \(left) remaining").monospacedDigit()
+                                if let reset = window.reset {
+                                    Text(reset, format: .dateTime.month().day().hour().minute())
+                                        .foregroundStyle(.secondary)
+                                    TimelineView(.periodic(from: .now, by: 60)) { timeline in
+                                        if reset > timeline.date {
+                                            Text("Resets \(reset, style: .relative)").foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        } label: { Text(duration(window.windowDurationMins)) }
                     }
                 }
             }
-        }.font(.caption)
+        }
     }
 }
 #endif

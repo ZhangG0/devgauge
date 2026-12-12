@@ -1,0 +1,50 @@
+#if os(macOS)
+import SwiftUI
+import Combine
+import UserNotifications
+
+@MainActor final class MonitorAlerts {
+    private let model: Model
+    private var observers: Set<AnyCancellable> = []
+
+    init(model: Model) { self.model = model }
+
+    static func requestAuthorization() async {
+        _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
+    }
+
+    func start() {
+        model.$hardware.map { ($0?.memory?.pressure_level ?? 0) >= 2 }.removeDuplicates()
+            .filter { $0 }.receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.notify("memory", String(localized: "Memory pressure is elevated"))
+            }.store(in: &observers)
+        model.$disk.map { _ in () }.throttle(for: .seconds(10), scheduler: RunLoop.main, latest: true)
+            .sink { [weak self] in self?.checkDisk() }.store(in: &observers)
+        model.$quota.compactMap { $0 }.receive(on: RunLoop.main)
+            .sink { [weak self] quota in
+                let threshold = UserDefaults.standard.object(forKey: "quotaAlertThreshold") as? Int ?? 10
+                if quota.buckets.contains(where: { $0.windows.contains(where: { $0.remaining <= Double(threshold) }) }) {
+                    self?.notify("quota", String(localized: "Codex quota is low"))
+                }
+            }.store(in: &observers)
+    }
+
+    private func checkDisk() {
+        let threshold = UserDefaults.standard.object(forKey: "diskAlertThreshold") as? Int ?? 10
+        if let free = model.diskFreePercent, free * 100 <= Double(threshold) {
+            notify("disk", String(localized: "Disk space is low"))
+        }
+    }
+
+    private func notify(_ id: String, _ title: String) {
+        let defaults = UserDefaults.standard
+        let key = "lastAlert-\(id)"
+        guard defaults.bool(forKey: "alertsEnabled"), Date().timeIntervalSince1970 - defaults.double(forKey: key) >= 3600 else { return }
+        defaults.set(Date().timeIntervalSince1970, forKey: key)
+        let content = UNMutableNotificationContent()
+        content.title = title
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+    }
+}
+#endif

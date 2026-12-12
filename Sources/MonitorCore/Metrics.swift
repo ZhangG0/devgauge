@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 public struct Hardware: Codable, Sendable {
     public struct Memory: Codable, Sendable { public let ram_total: Double?, ram_usage: Double?, pressure_level: Int? }
@@ -7,21 +8,35 @@ public struct Hardware: Codable, Sendable {
 }
 public struct NetworkResult: Codable, Sendable {
     public enum Source: String, Codable, Sendable { case apple, cloudflare }
+    public struct Issue: Codable, Sendable, Equatable {
+        public enum Phase: String, Codable, Sendable { case idleLatency, download, upload }
+        public enum Reason: String, Codable, Sendable, Error { case timedOut, offline, server, invalidResponse, transport }
+        public let phase: Phase
+        public let reason: Reason
+    }
+
     public let date: Date, downloadMbps: Double?, uploadMbps: Double?, idleMs: Double?
     public let source: Source?
+    public let issues: [Issue]?
 
-    init(date: Date, downloadMbps: Double?, uploadMbps: Double?, idleMs: Double?, source: Source) {
+    init(date: Date, downloadMbps: Double?, uploadMbps: Double?, idleMs: Double?, source: Source, issues: [Issue]? = nil) {
         self.date = date
         self.downloadMbps = downloadMbps
         self.uploadMbps = uploadMbps
         self.idleMs = idleMs
         self.source = source
+        self.issues = issues
     }
     public init(data: Data, date: Date = Date()) throws {
         let v = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
-        func number(_ key: String) -> Double? { guard let n = v[key] as? NSNumber, n.doubleValue.isFinite, n.doubleValue >= 0 else { return nil }; return n.doubleValue }
+        func number(_ key: String) -> Double? {
+            guard let number = v[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite, number.doubleValue >= 0 else { return nil }
+            return number.doubleValue
+        }
         self.date = date
         source = .apple
+        issues = nil
         downloadMbps = number("dl_throughput").flatMap { $0 > 0 ? $0 / 1e6 : nil }
         uploadMbps = number("ul_throughput").flatMap { $0 > 0 ? $0 / 1e6 : nil }
         idleMs = number("base_rtt")

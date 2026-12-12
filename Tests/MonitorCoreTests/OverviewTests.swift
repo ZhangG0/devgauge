@@ -2,14 +2,18 @@ import XCTest
 @testable import MonitorCore
 
 final class OverviewTests: XCTestCase {
-    func testQuotaUsesCodexBucketAndDoesNotInventMissingLimits() throws {
-        let windows = try CodexQuota.parse([
+    func testQuotaUsesDynamicBucketsAndDoesNotInventMissingLimits() throws {
+        let quota = try CodexQuota.parse([
             "rateLimits": ["primary": ["usedPercent": 0]],
             "rateLimitsByLimitId": ["codex": [
                 "primary": ["usedPercent": 28, "windowDurationMins": 300, "resetsAt": 1_800_000_000],
                 "secondary": ["usedPercent": 100, "windowDurationMins": 10080]
-            ]]
-        ])
+            ], "model-family": ["limitName": "Model family", "primary": ["usedPercent": 12.5]]]
+        ], accountPlan: "pro")
+        XCTAssertEqual(quota.plan, "pro")
+        XCTAssertEqual(quota.buckets.map(\.id), ["codex", "model-family"])
+        XCTAssertEqual(quota.buckets.last?.windows.first?.remaining, 87.5)
+        let windows = try XCTUnwrap(quota.buckets.first?.windows)
         XCTAssertEqual(windows.map(\.remaining), [72, 0])
         XCTAssertEqual(windows.first?.reset?.timeIntervalSince1970, 1_800_000_000)
         XCTAssertNil(windows.last?.reset)
@@ -33,10 +37,28 @@ final class OverviewTests: XCTestCase {
         _ = try a.exchange(in: dir)
         let results = try b.exchange(in: dir)
         XCTAssertEqual(results.count, 2)
-        XCTAssertEqual(DeviceSnapshot.todayTotal(results + [device(-90), device(120)], at: now), 20)
-        XCTAssertNil(DeviceSnapshot.todayTotal(results, at: now.addingTimeInterval(601)))
+        XCTAssertEqual(results.compactMap(\.today), [10, 10])
+        XCTAssertEqual(a.status(at: now), .current)
+        XCTAssertEqual(a.status(at: now.addingTimeInterval(601)), .stale)
+        XCTAssertEqual(a.status(at: now.addingTimeInterval(1801)), .offline)
+        XCTAssertEqual(device(120).status(at: now), .stale)
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(a)) as? [String: Any])
         XCTAssertEqual(Set(fields.keys), ["id", "date", "today", "week"])
+    }
+
+    func testSharesOnlySelectedFieldsAndCanRemoveTheWriter() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let a = DeviceSnapshot(id: UUID(), usage: nil, hardware: nil, traffic: nil,
+                               name: "Desk", deviceType: "Mac mini", month: 17, collecting: false)
+        let b = DeviceSnapshot(id: UUID(), usage: nil, hardware: nil, traffic: nil)
+        _ = try a.exchange(in: directory)
+        XCTAssertEqual(try b.exchange(in: directory).first(where: { $0.id == a.id })?.displayName, "Desk")
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(a)) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["id", "date", "name", "deviceType", "month", "collecting"])
+        try DeviceSnapshot.removeSnapshot(of: a.id, in: directory)
+        XCTAssertEqual(try b.exchange(in: directory).map(\.id), [b.id])
     }
 
     func testSyncRejectsSymlinkDestination() throws {

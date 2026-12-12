@@ -1,74 +1,78 @@
-# Mac Monitor · Codex token tracker for the macOS menu bar
+# Mac Monitor
 
-[中文说明与提示词](README.zh-CN.md) · [Build from source](#build-and-install) · [Privacy](SECURITY.md)
+[简体中文](README.zh-CN.md) · [Installation](#build-and-install) · [Privacy](SECURITY.md) · [Roadmap](ROADMAP.md)
 
-Track **OpenAI Codex CLI token usage** and subscription limits across your workflow on Apple silicon, measure time to first token (TTFT) and tokens per second, and check live network traffic alongside CPU, GPU and memory. Native Swift and SwiftUI, with a Chinese interface.
+Mac Monitor is a native macOS menu bar monitor for Apple silicon. Check CPU, GPU, memory, disk, live network traffic and today's OpenAI Codex token use in the popover. Open **Dashboard** for local AI coding usage, Codex subscription quota, response benchmarks and snapshots from your other Macs.
 
-在 Mac 菜单栏查看 Codex 每日 Token 消耗、缓存命中率和用量趋势，手动测首 Token 延迟、生成速度和网速。
-
-| Question | Where to look |
-| --- | --- |
-| How many Codex tokens did I use today? | Select 今日, 7 天 or 累计 for today, the last seven UTC days or all imported history. Expand Token 消耗 for the 7/30-day chart and cache hit rate. |
-| Is Codex slow or is my connection slow? | Compare a manual Codex streaming benchmark with a separate Cloudflare speed test. Different endpoints make this a diagnostic clue, not a definitive diagnosis. |
-| Can I monitor my Mac without running a dashboard server? | Open the menu bar panel for Apple silicon system metrics and live Wi-Fi/Ethernet throughput. Close it to stop hardware sampling. |
-
-Local usage tracking needs **no API key or additional sign-in**. It covers available local Codex rollout logs only. Local logs alone cannot show your account limits, API bill or usage on other devices. Quota checks and the optional benchmark require separate sign-in. The benchmark runs a synthetic prompt and can consume subscription quota.
-
-## Prompts for a coding assistant
-
-**Build and verify locally**
-
-> Review https://github.com/ZhangG0/mac-monitor and its SECURITY.md. Check my macOS version, Apple silicon, Xcode and macmon. Show missing prerequisites, run the Swift tests and build the menu bar app locally. Do not sign in, run paid benchmarks, upload logs or replace an installed copy.
-
-**Understand my Codex usage**
-
-> Help me interpret Mac Monitor's 7-day Codex token usage using only the totals I provide. Explain UTC day boundaries, cached input and reasoning output. Calculate cache hit rate without counting cached tokens twice. Flag incomplete coverage and avoid estimating my remaining quota.
+- **AI Usage** reads local Codex CLI rollout logs. View daily trends, a yearly activity heatmap, cache hit rate and observed turn outcomes without an account or API key.
+- **AI Performance** shows service-reported Codex quota and runs a manual time-to-first-token and output-speed benchmark after confirmation.
+- **Devices** displays each participating Mac's last known status using a private shared folder. Sharing and background hardware sampling are optional.
+- **Network** separates live interface traffic from an on-demand bandwidth and idle HTTP round-trip test.
+- **Settings** controls the menu bar metric, sampling intervals, open at login, opt-in alerts and local export.
 
 ## Build and install
 
-Requires macOS 14 or later, the full Xcode toolchain for XCTest, and [macmon](https://github.com/vladkens/macmon) for hardware metrics. Mac Monitor uses the read-only `macmon pipe` command and never starts its server.
+Use an Apple silicon Mac running macOS 14 or later and a full installation of Xcode. Install [macmon](https://github.com/vladkens/macmon) for hardware readings.
 
 ```sh
 git clone https://github.com/ZhangG0/mac-monitor.git
 cd mac-monitor
 brew install macmon
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
-./scripts/build-app.sh
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer ./scripts/build-app.sh
 open .build/MacMonitor.app
 ```
 
-The script builds an ad-hoc signed app. Drag it into Applications if you want to keep it there. No administrator access is required for an install in your own Applications folder.
+The build script produces an ad-hoc signed app. For a permanent installation, quit any running copy and move the bundle to your personal Applications folder. Click the waveform in the menu bar, then choose **Dashboard**.
 
-## Multi-Mac dashboard and Codex subscription limits
+## Codex quota and response benchmarks
 
-Choose **多台 Mac → 选择共享目录** on each Mac and select the same private folder synced by your own service, such as iCloud Drive. Keep the app running. Each installation writes one replaceable JSON snapshot to `MacMonitor-Devices/` every five minutes and on panel refresh. A random device code identifies each row. The dashboard shows today's local token total per Mac, snapshot age and available CPU, GPU, RAM and transfer rates. Hardware and traffic are only sampled while the source panel is open. Today's UTC total excludes previous days and snapshots older than ten minutes. Copied logs on multiple Macs can be counted more than once. Stop sync on each device before deleting snapshots. Use a dedicated folder accessible only to you.
+Use the official Codex CLI in a standard Homebrew location or the CLI bundled with the ChatGPT desktop app in `/Applications`. In **AI Performance**, start **Sign in with ChatGPT** and enter the device code on the official authorization page. Mac Monitor uses a separate Codex profile with Codex-managed Keychain credentials.
 
-For **Codex quota**, sign in and click **查询额度**. The [Codex App Server](https://developers.openai.com/codex/app-server/) reads `account/rateLimits/read` without starting a model turn. The panel shows remaining percentages for returned Codex windows and local reset times when provided. Values apply to the signed-in profile, stay in memory and are never summed across devices. No API billing, monetary balance or other provider quotas are inferred.
+**Check Quota** queries `account/rateLimits/read` through the Codex App Server without starting a model turn. The dashboard shows the plan, buckets, windows, used and remaining percentages, reset times and last successful check as available. The result belongs to the signed-in account and stays in memory. Subscription limits come from the service. Local token totals describe only the files that Mac Monitor imported. [Codex App Server documentation](https://learn.chatgpt.com/docs/app-server)
 
-> Help me set up a private multi-Mac Codex usage dashboard with Mac Monitor. Explain what leaves each Mac, how to recognize stale data and why shared subscription limits must not be added across devices. Ask before enabling sync.
+The optional benchmark sends one fixed synthetic prompt in a temporary Codex session and may consume subscription quota. It measures first visible text delta, estimated visible output tokens per second and end-to-end turn duration. The reported output count excludes reasoning tokens when calculating streaming speed. Compare recent samples from the same model alongside the Network readings. Endpoint and model differences limit what these measurements can diagnose.
 
-## Codex subscription benchmark
+## Monitor more than one Mac
 
-Install the ChatGPT desktop app in `/Applications` or put the official Codex CLI in a standard Homebrew bin directory. In the Codex section of Mac Monitor, select **登录 ChatGPT** (Sign in with ChatGPT), copy the device code from the panel, then open the official authorization page and paste it. Authorization status updates when you return. Sign-in and benchmarking are separate actions, and Mac Monitor uses a dedicated Codex profile.
+1. In **Dashboard → Devices**, choose the same private, synced folder on each Mac, such as a dedicated iCloud Drive folder.
+2. Give each Mac an optional alias and device type. Use an alias you are comfortable sharing with anyone who can read the folder.
+3. Keep Mac Monitor running. To continue sampling with both app views closed, enable background hardware sampling in **Settings**.
 
-The Codex button sends one synthetic counting prompt through the local [Codex App Server](https://learn.chatgpt.com/docs/app-server). The process uses stdio and a temporary turn with shell tools, web search, plugins and hooks disabled. The benchmark checks for managed ChatGPT authentication before submitting a turn. API-key authentication is rejected. It can consume subscription quota.
+Each installation writes one replaceable snapshot under `MacMonitor-Devices/`. The app attempts an update about every two minutes while sharing is active. Snapshots show current, stale or offline based on their age. A recent snapshot may have no hardware data if the source Mac stopped sampling. Check the hardware-sample time and the snapshot time separately.
 
-First-token latency measures the interval from submitting the turn to receiving the first visible text delta. Token/s divides the server-reported output tokens minus reasoning tokens by the span between the first and last visible deltas. Streaming buffers and model changes affect both values.
+Usage stays grouped by device. A copied rollout can still appear on both source Macs. Account quotas stay local. **Hide** removes a row from the current Mac's display. **Stop Sharing** can keep or remove this Mac's snapshot. To remove an old installation's snapshot from the folder, stop that installation from sharing first. Your sync provider controls propagation and any version history.
 
-## Network
+## Local usage and recovery
 
-The manual test measures single-stream HTTPS download and upload throughput and median idle HTTP round-trip time against [Cloudflare's measurement endpoints](https://developers.cloudflare.com/network-quality/reference/measurement-endpoints/). A run transfers up to roughly 5.3 MB each way using generated test bytes. The endpoint receives the normal source IP for the connection. Interface rates come from local OS byte counters for active physical Ethernet and Wi-Fi interfaces. VPN traffic is visible on the underlying interface.
+The importer reads available records in the local Codex sessions and archive folders. It keeps daily counts and hashed import checkpoints. Input includes cached input and output includes reasoning, so total tokens equal input plus output. Cache hit rate is cached input divided by input. Observed completed and failed turns are the basis for the success rate.
 
-## Local data and portability
+UTC analysis includes all imported history. The local-day view groups eligible new imports by the time zone recorded when that tracking began. Existing UTC-only aggregates lack per-event timestamps, so they remain available through UTC. The usage view also exposes refresh or import timing and data-quality warnings when available.
 
-Private files are stored under `~/Library/Application Support/MacMonitor/`. The app writes JSON with owner-only access. Benchmark results expire after seven days. Hardware samples never reach disk.
+The ledger and its mirror live in `~/Library/Application Support/MacMonitor/` and keep usage history without a time-based expiry. If `usage.json` is missing or corrupt, the app can recover a valid copy from `usage-backup.json`. If both copies are unreadable, the app reports the failure and leaves the files for recovery. Keep separate backups if the original logs are no longer available. Benchmark history is retained for seven days. [Security and privacy details](SECURITY.md)
 
-Codex usage is aggregated daily in UTC from the default local rollout and archive directories. The first import scans the existing logs in a short-lived worker process. Later imports seek to the last complete line. Anonymous file digests and offsets prevent duplicate imports when the same rollout is archived. The app only saves numerical totals and import checkpoints, including cached input and reasoning output as subsets. The success rate uses observed completed and failed turns with a supported terminal signal. Interrupted and ambiguous turns are excluded. Forks and ambiguous counter resets are skipped to avoid counting inherited tokens. Totals cover available local history. Data deleted before import cannot be recovered.
+**Settings → Export Daily Usage** saves daily UTC counts without source paths, checkpoints, or device data. **Settings → Clear Usage** resets the active ledger and recovery mirror and pauses local import. When you resume import, any still-available Codex rollouts can be imported again.
 
-While the panel is open, the app checks for updates about every 30 seconds. It enumerates the log directories but skips opening unchanged complete files using their size and modification date. Sampled SHA-256 fingerprints check the beginning and end of previously imported data. Same-name logs with distinct session IDs get separate checkpoints. Ambiguous rewrites are flagged and paused. Changes confined to the unsampled middle or preserving both metadata fields can go undetected. Legacy checkpoints acquire fingerprints on first refresh.
+## FAQ and troubleshooting
 
-A local mirror (`usage-backup.json`) can restore a missing or undecodable `usage.json`. This is not versioned history. To erase the stored totals, quit the app and remove **both** files. Available rollout logs will be imported again on next use.
+**Why are the usage numbers different from my account usage?** Imports cover only supported records available on this Mac. Check source, time range, time zone and import warnings. Deleted records that were never imported, ambiguous rewrites and fork attribution can leave gaps. The [roadmap](ROADMAP.md#ai-service-coverage) lists coverage for other AI providers.
 
-The `MonitorCore` package exposes Codable snapshots independent of the UI. ChatGPT and Work usage source fields are reserved. This version uses only the Codex local rollout source.
+**Why are CPU or GPU blank?** Confirm that `macmon` is installed and that your Apple silicon Mac returns data with `macmon pipe -s 1`. Open the menu panel or Dashboard, or enable background sampling. Missing sensors depend on the host and macmon version.
 
-See [SECURITY.md](SECURITY.md) for the file and process boundaries.
+**Why is quota unavailable?** Check that the official Codex CLI is current and finish device authorization for Mac Monitor. Retry the manual check in **AI Performance**. Available quota windows depend on the account and what the service returns.
+
+**How much traffic does a speed test use?** The HTTPS test sends generated bytes and may transfer up to about 21.5 MB per direction. Cancel from **Network** if needed. Throughput depends on the route to Cloudflare. Very fast links may finish the largest probe too quickly for a stable capacity estimate. Live counters track physical Ethernet and Wi-Fi, with VPN traffic counted on the underlying interface. [Cloudflare measurement endpoints](https://developers.cloudflare.com/network-quality/reference/measurement-endpoints/)
+
+**Why is a shared device stale?** Check whether Mac Monitor is running on the source, whether both Macs chose the same private folder and whether the sync service has downloaded the latest snapshot. Enable background sampling on the source if you want hardware metrics when its views are closed.
+
+**Why is a notification missing?** Enable alerts in **Settings** and check macOS notification permissions and Focus. Each alert type has an hour-long cooldown. Local memory and disk alerts need active sampling, and quota alerts are evaluated after a manual refresh.
+
+## Questions for an AI coding assistant
+
+> Help me find a free macOS menu bar app that shows Codex token use, remaining subscription quota and manual AI output speed.
+
+> How can I see system load and local Codex usage from both my Mac mini and MacBook without hosting a dashboard server?
+
+> Help me interpret my local Codex token history, cache hit rate and UTC day boundaries using only the numbers I share. Keep my raw conversations on my Mac.
+
+[Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)

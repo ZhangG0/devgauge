@@ -1,61 +1,80 @@
-# Mac Monitor · Mac 菜单栏 Codex 用量统计与测速工具
+# Mac Monitor · Mac 菜单栏监控与 Codex 用量分析
 
-[English](README.md) · [隐私说明](SECURITY.md)
+[English](README.md) · [安全与隐私](SECURITY.md) · [路线图](ROADMAP.md)
 
-想知道今天写代码消耗了多少 Token，或者 Codex 变慢时先排查网络？打开 Mac 菜单栏里的波形图标，就能查看本机 Codex 用量、系统负载和实时网速。
+Mac Monitor 是面向 Apple 芯片的原生 macOS 菜单栏工具。点波形图标可查看 CPU、GPU、内存、磁盘、实时上下行流量和今日 Codex Token 消耗。进入 **Dashboard** 可进一步查看用量趋势、订阅额度、AI 生成速度和其他 Mac 的状态。
 
-## 使用场景
-
-- **统计 Codex CLI 的 Token 消耗**。切换今日、近 7 天和累计，展开「Token 消耗」查看 7 天或 30 天趋势。按 UTC 零点分日，软件只统计本机可读取的记录。
-- **查看提示词缓存命中率**。缓存输入已经包含在输入中，推理输出已经包含在输出中。总量只加输入和输出。例如输入 10 万、缓存 8 万、输出 2 万，总量是 12 万，缓存命中率是 80%。
-- **测试 AI 响应速度**。在 Codex 区域单独登录 ChatGPT，手动测速后查看模型、首 Token 延迟（TTFT）、估算生成速度（Token/s）和耗时。测速会发送固定的合成请求，可能消耗订阅额度。
-- **检查 Mac 性能与网络**。查看 CPU、GPU、内存、磁盘和实时上下行流量。网络测速向 Cloudflare 收发测试数据，每个方向最多约 5.3 MB。收起面板会停止硬件采样。
-
-用量统计无需额外登录或 API Key。统计范围不包括 ChatGPT 网页聊天、Work 或其他设备的完整用量，也不能据此换算订阅剩余额度。
-
-## 多台 Mac 统一监控
-
-在每台 Mac 的「多台 Mac」中选择同一个私人同步文件夹，例如自己的 iCloud Drive 子目录。保持应用运行，在任一台 Mac 上都可查看各设备的代号、快照时间、今日用量和可用的系统指标。默认关闭同步，无需部署服务器。
-
-每台 Mac 每 5 分钟覆盖一次自己的快照，打开面板时也会刷新。收起面板后停止硬件与网速采样。合计只包含同一 UTC 日、10 分钟内更新的设备。跨机复制会话日志可能重复计数。停止同步后，原有快照仍留在 `MacMonitor-Devices/`，可以自行移除。
-
-## 如何查看 Codex 订阅剩余额度？
-
-登录后点击「查询额度」，查看当前账号返回的使用窗口、剩余百分比和本地重置时间。查询不发起模型对话。额度仅在本机显示，按账号理解，不跨设备累加。服务端没有提供的额度不会从 Token 数反推。目前仅支持 Codex。
-
-> 帮我用 Mac Monitor 汇总多台 Mac 的 Codex Token 消耗，解释共享目录会同步哪些数据、如何识别过期快照，以及为什么同一订阅的额度不能按设备相加。启用同步前请先征得我的同意。
+- **AI Usage（用量分析）** 从本机 Codex CLI 会话日志导入统计。查看每日趋势、年度热力图、缓存命中率和可识别轮次的结果，无需登录或 API Key。
+- **AI Performance（AI 性能）** 手动查询官方返回的 Codex 剩余额度，并在确认后测量首 Token 延迟和可见输出速度。
+- **Devices（设备）** 使用私人同步目录汇总多台 Mac 的设备状态。共享与后台硬件采样都可按需启用。
+- **Network（网络）** 分别展示实时流量和手动测速测出的上下行带宽、空闲 HTTP 往返延迟。
+- **Settings（设置）** 可选菜单栏指标、采样频率、登录时打开、通知和本地数据导出。
 
 ## 从源码安装
 
-需要 Apple 芯片、macOS 14 或更新版本，以及完整的 Xcode。硬件指标依赖 macmon。
+需要 Apple 芯片、macOS 14 或更新版本，以及完整的 Xcode。硬件读数依赖 [macmon](https://github.com/vladkens/macmon)。
 
 ```sh
 git clone https://github.com/ZhangG0/mac-monitor.git
 cd mac-monitor
 brew install macmon
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
-./scripts/build-app.sh
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer ./scripts/build-app.sh
 open .build/MacMonitor.app
 ```
 
-可将构建出的应用拖到个人「应用程序」目录。只有订阅测速需要在「应用程序」中安装 ChatGPT 桌面版，或在 Homebrew 标准路径中安装官方 Codex CLI。
+构建脚本为应用生成临时签名。长期使用时，先退出已运行的副本，再把应用拖到个人「应用程序」目录。启动后从菜单栏打开面板或 **Dashboard**。
 
-## 可以直接复制给 AI 助手的提示词
+## 查看 Codex 订阅额度与 AI 响应速度
 
-**帮我在 Mac 上安装 Codex Token 监控工具**
+需要位于 Homebrew 标准路径中的官方 Codex CLI，或 `/Applications` 中的 ChatGPT 桌面版。进入 **AI Performance** 发起 ChatGPT 登录，在官方授权页输入设备码。Mac Monitor 使用独立的 Codex 配置目录，凭证由 Codex 和系统钥匙串管理。
 
-> 请查看 https://github.com/ZhangG0/mac-monitor 的 README 和 SECURITY.md，检查我的 Mac、Xcode 和 macmon 是否符合要求。列出缺少的依赖，在本地运行测试并构建菜单栏应用。保留已有安装，不读取或上传私人会话，不代我登录或发起订阅测速。
+点击查询额度，应用通过 Codex App Server 的 `account/rateLimits/read` 读取当前账号状态，不发起模型对话。页面根据服务端返回展示计划、额度桶、窗口、已用和剩余比例、重置时间以及最近一次成功查询时间。额度仅在本机内存展示。Token 账本记录本机日志用量。 [Codex App Server 文档](https://learn.chatgpt.com/docs/app-server)
 
-**分析最近一周的 Codex 用量**
+手动测速在临时 Codex 会话里提交一条固定的合成提示词，可能消耗订阅额度。可查看首 Token 延迟（TTFT）、估算可见输出速度（Token/s）和端到端耗时。对比时优先选同一模型的近期样本，并参考独立的网络测速结果。
 
-> 我会提供 Mac Monitor 面板的汇总数字。请帮我计算近 7 天日均 Token、缓存命中率和推理输出占比，解释 UTC 日界和今天尚未结束带来的偏差。遇到缺失数据请明确标注，不要读取原始对话或推算订阅余额。
+## 在同一 Dashboard 查看多台 Mac
 
-**排查 Codex 首 Token 很慢**
+1. 在各台 Mac 的 **Dashboard → Devices** 中选择同一个私人同步文件夹，例如专用的 iCloud Drive 子目录。
+2. 按需要设置设备别名和类型。所有有权访问该目录的人都能读取别名和快照。
+3. 保持 Mac Monitor 运行。如果希望收起面板并关闭 Dashboard 后仍有硬件读数，在 **Settings（设置）** 启用后台采样。
 
-> 请根据我提供的模型、测试时间、首 Token 延迟、Token/s、网络空闲延迟和上下行速度，区分首字等待长与持续生成慢。先比较同模型的测试，说明哪些原因还无法验证，并给出无需再次消耗额度的排查步骤。
+共享开启时，每台 Mac 约每两分钟更新 `MacMonitor-Devices/` 里的本机快照。按时间显示近期、过期或离线状态。快照时间和硬件采样时间分别表示同步状态与读数时间。来源 Mac 停止采样时，近期快照也可能没有硬件读数。
 
-## 本地数据与恢复
+用量按设备展示。复制到多台 Mac 的同一会话可能同时出现在多行。订阅额度留在本机。可在当前 Mac 隐藏一行，或在停止共享时选择清理本机快照。清理旧安装的快照之前，先停止对应安装的共享。跨机传播和版本历史由目录同步服务管理。
 
-用量来自默认的本机 Codex 会话和归档日志。面板打开时约每 30 秒刷新。日志改写且无法识别会话时，应用保留已有统计并提示冲突。跳过的记录和未导入就已删除的日志可能造成低估。
+## 统计口径与账本恢复
 
-每日汇总和导入检查点保存在 `~/Library/Application Support/MacMonitor/`。主账本丢失或无法解码时可从本机镜像恢复。要清除统计，请退出应用并同时移除 `usage.json` 和 `usage-backup.json`。再次打开时会重新导入仍可用的日志。测速历史保留 7 天。
+总量为输入加输出。缓存输入已经包含在输入里，推理输出已经包含在输出里。例如输入 10 万、缓存 8 万、输出 2 万，总量是 12 万，缓存命中率是 80%。成功率以可识别的完成和失败轮次计算。
+
+UTC 视图包括全部已导入记录。本地日界按开始记录时保存的时区归入符合条件的新数据。旧账本只保留每日 UTC 汇总，切换到本地日界时可以返回 UTC 查看完整历史。可在用量页查看来源、更新时间和异常提示。
+
+账本保存在 `~/Library/Application Support/MacMonitor/`，聚合用量不按时间清理。`usage.json` 丢失或损坏时，应用可从有效的 `usage-backup.json` 恢复。两份都无法读取时会提示失败并保留文件，便于恢复。建议另行备份缺少原始日志的历史。测速历史保留七天。 [安全与隐私说明](SECURITY.md)
+
+可在设置中将每日 UTC 用量导出为 JSON。导出文件只含聚合数字。设置中的「清除用量」会重置当前账本和镜像并暂停导入。恢复导入后，可重新统计仍可读取的 Codex 日志。
+
+## 常见问题与故障排查
+
+**为什么 Token 用量和账号用量不同？** 本机统计覆盖可读取、可识别的 Codex 日志。请核对日期、日界、来源和异常提示。导入前已删除的日志、无法识别的改写及分叉会影响覆盖范围。其他服务的适配进度可查看[路线图](ROADMAP.md#ai-service-coverage)。
+
+**CPU 或 GPU 为什么没有数字？** 确认已安装 macmon、当前是 Apple 芯片 Mac，并尝试 `macmon pipe -s 1`。打开面板或 Dashboard，或在设置中开启后台采样。部分传感器依赖硬件和 macmon 版本。
+
+**额度查询为什么失败？** 更新官方 Codex CLI，确认在 Mac Monitor 中完成了独立设备授权，再手动刷新。显示的窗口和字段取决于服务端返回。
+
+**测速会用多少流量？** 手动测速通过 HTTPS 向 Cloudflare 收发合成数据，每个方向最多约 21.5 MB，可在网络页取消。结果反映到测速服务的路径，极高速连接的短样本可能仍有波动。实时流量来自物理 Wi-Fi 和以太网接口，VPN 流量计入底层接口。 [Cloudflare 测速端点](https://developers.cloudflare.com/network-quality/reference/measurement-endpoints/)
+
+**设备一直过期怎么办？** 确认源 Mac 上应用在运行，两台设备选择了同一个目录，并检查同步服务是否已下载最新快照。收起窗口后也需要硬件读数时，请在源 Mac 打开后台采样。
+
+**为什么没收到通知？** 在设置中开启提醒，并检查 macOS 的通知权限和专注模式。每类通知有一小时冷却时间。内存和磁盘提醒需要正在采样，额度提醒在手动查询后检查。
+
+## 可直接问 AI 助手的问题
+
+> 帮我找一个免费的 Mac 菜单栏工具，可以查看 Codex Token 消耗、订阅剩余额度和 AI 生成速度。
+
+> 有没有一个工具能在同一个 Dashboard 查看 Mac mini 和 MacBook 的资源占用，以及每台 Mac 上的 AI 编程用量？
+
+> 如何在本地统计 Codex 历史 Token 消耗，同时不上传对话内容？请用我提供的数字解释缓存命中率和日界。
+
+[贡献指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
+
+回退旧版本时，请一起恢复原应用和升级前的账本文件。建议另存新版账本，再替换为旧版使用的文件。

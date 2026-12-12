@@ -1,5 +1,4 @@
 import Foundation
-import CoreFoundation
 import CryptoKit
 #if canImport(Darwin)
 import Darwin
@@ -17,20 +16,144 @@ public struct Usage: Codable, Equatable, Sendable {
         input += other.input; cached += other.cached; output += other.output; reasoning += other.reasoning
         completed += other.completed; failed += other.failed; interrupted += other.interrupted; unknown += other.unknown
     }
-    static func tokens(_ obj: [String: Any]) -> Usage? {
-        func number(_ key: String) -> Int64? {
-            guard let x = obj[key] as? NSNumber, CFGetTypeID(x) != CFBooleanGetTypeID(), x.doubleValue >= 0, x.doubleValue <= 1e12, x.doubleValue.rounded() == x.doubleValue else { return nil }
-            return x.int64Value
-        }
-        guard let i = number("input_tokens"), let o = number("output_tokens") else { return nil }
-        let c = number("cached_input_tokens") ?? 0, r = number("reasoning_output_tokens") ?? 0
-        guard c <= i, r <= o else { return nil }
-        var u = Usage(); u.input = i; u.cached = c; u.output = o; u.reasoning = r; return u
-    }
     func delta(from prev: Usage) -> Usage? {
-        guard input >= prev.input, output >= prev.output, cached >= prev.cached, reasoning >= prev.reasoning else { return nil }
+        guard prev.input >= 0, prev.output >= 0, prev.cached >= 0, prev.reasoning >= 0,
+              input >= prev.input, output >= prev.output, cached >= prev.cached, reasoning >= prev.reasoning else { return nil }
         var u = Usage(); u.input = input-prev.input; u.output = output-prev.output; u.cached = cached-prev.cached; u.reasoning = reasoning-prev.reasoning
         guard u.cached <= u.input, u.reasoning <= u.output else { return nil }; return u
+    }
+}
+
+private struct ReportedTokens: Decodable {
+    let usage: Usage
+
+    private enum CodingKeys: String, CodingKey {
+        case input = "input_tokens"
+        case cached = "cached_input_tokens"
+        case output = "output_tokens"
+        case reasoning = "reasoning_output_tokens"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        var usage = Usage()
+        usage.input = try values.decode(Int64.self, forKey: .input)
+        usage.output = try values.decode(Int64.self, forKey: .output)
+        usage.cached = try values.decodeIfPresent(Int64.self, forKey: .cached) ?? 0
+        usage.reasoning = try values.decodeIfPresent(Int64.self, forKey: .reasoning) ?? 0
+        guard (0...1_000_000_000_000).contains(usage.input),
+              (0...1_000_000_000_000).contains(usage.output),
+              (0...usage.input).contains(usage.cached),
+              (0...usage.output).contains(usage.reasoning) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid token counters"))
+        }
+        self.usage = usage
+    }
+}
+
+private struct RolloutRecord: Decodable {
+    enum EventKind: String {
+        case tokenCount = "token_count"
+        case taskStarted = "task_started"
+        case taskComplete = "task_complete"
+        case taskFailed = "task_failed"
+        case turnAborted = "turn_aborted"
+        case error
+    }
+
+    struct Counters: Decodable {
+        let total: ReportedTokens
+        let last: ReportedTokens
+
+        private enum CodingKeys: String, CodingKey {
+            case total = "total_token_usage"
+            case last = "last_token_usage"
+        }
+    }
+
+    private enum RecordKeys: String, CodingKey { case type, timestamp, payload }
+    private enum PayloadKeys: String, CodingKey {
+        case type, id, info, status, error, timestamp
+        case forkedFrom = "forked_from_id"
+        case legacyForkedFrom = "forkedFromId"
+        case turnID = "turn_id"
+        case willRetry = "will_retry"
+        case lastAgentMessage = "last_agent_message"
+    }
+
+    var kind: EventKind?
+    var timestamp: String?
+    var sessionID: String?
+    var sessionCreatedAt: String?
+    var turnID: String?
+    var counters: Counters?
+    var isFork = false
+    var isMetadata = false
+    var willRetry: Bool?
+    var status: String?
+    var hasError = false
+    var hasExplicitSuccess = false
+
+    init(from decoder: Decoder) throws {
+        let record = try decoder.container(keyedBy: RecordKeys.self)
+        let type = try record.decode(String.self, forKey: .type)
+        guard type == "session_meta" || type == "event_msg" else { return }
+        let payload = try record.nestedContainer(keyedBy: PayloadKeys.self, forKey: .payload)
+        if type == "session_meta" {
+            isMetadata = true
+            sessionID = try payload.decodeIfPresent(String.self, forKey: .id)
+            sessionCreatedAt = try payload.decodeIfPresent(String.self, forKey: .timestamp)
+            isFork = try Self.hasValue(.forkedFrom, in: payload) || Self.hasValue(.legacyForkedFrom, in: payload)
+            return
+        }
+        guard let kind = EventKind(rawValue: try payload.decode(String.self, forKey: .type)) else { return }
+        self.kind = kind
+        timestamp = try record.decode(String.self, forKey: .timestamp)
+        switch kind {
+        case .tokenCount:
+            counters = try payload.decodeIfPresent(Counters.self, forKey: .info)
+        case .taskStarted, .taskComplete, .taskFailed, .turnAborted, .error:
+            turnID = try payload.decodeIfPresent(String.self, forKey: .turnID)
+            if kind == .error { willRetry = try payload.decodeIfPresent(Bool.self, forKey: .willRetry) }
+            if kind == .taskComplete || kind == .turnAborted {
+                status = try payload.decodeIfPresent(String.self, forKey: .status)
+                hasError = try Self.hasValue(.error, in: payload)
+                // Older Codex builds have no terminal status. Check the field marker without decoding the reply.
+                hasExplicitSuccess = try (payload.contains(.error) && payload.decodeNil(forKey: .error))
+                    || Self.hasValue(.lastAgentMessage, in: payload)
+            }
+        }
+    }
+
+    private static func hasValue(_ key: PayloadKeys, in payload: KeyedDecodingContainer<PayloadKeys>) throws -> Bool {
+        try payload.contains(key) && !payload.decodeNil(forKey: key)
+    }
+}
+
+struct RolloutFileStamp: Codable, Equatable, Sendable {
+    let device: Int64
+    let inode: UInt64
+    let size: UInt64
+    let modifiedSeconds: Int64
+    let modifiedNanos: Int64
+    let changedSeconds: Int64
+    let changedNanos: Int64
+
+    init(_ metadata: stat) {
+        device = Int64(metadata.st_dev)
+        inode = UInt64(metadata.st_ino)
+        size = UInt64(metadata.st_size)
+        #if canImport(Darwin)
+        let modified = metadata.st_mtimespec
+        let changed = metadata.st_ctimespec
+        #else
+        let modified = metadata.st_mtim
+        let changed = metadata.st_ctim
+        #endif
+        modifiedSeconds = Int64(modified.tv_sec)
+        modifiedNanos = Int64(modified.tv_nsec)
+        changedSeconds = Int64(changed.tv_sec)
+        changedNanos = Int64(changed.tv_nsec)
     }
 }
 
@@ -40,10 +163,22 @@ public struct Cursor: Equatable, Codable, Sendable {
     var forked = false
     var fingerprint: Data?
     var sessionHash: Data?
+    var rolloutHash: Data?
     var modified: Date?
+    var fileStamps: [RolloutFileStamp]?
     var conflict: Bool?
     var turnOpen = false
     var terminalError: Bool?
+    var turnHash: Data?
+    var lastClosedTurn: Data?
+    var lastTokenDate: Date?
+
+    mutating func remember(_ stamp: RolloutFileStamp) {
+        var known = fileStamps ?? []
+        known.removeAll { $0.device == stamp.device && $0.inode == stamp.inode }
+        known.append(stamp)
+        fileStamps = Array(known.suffix(4))
+    }
 }
 
 /// Numeric daily totals and import checkpoints only. UTC day boundaries are stable across travel.
@@ -52,22 +187,69 @@ public struct Ledger: Equatable, Codable, Sendable {
     public private(set) var days: [String: Usage] = [:]
     public var conflicts: Int { cursors.values.filter { $0.conflict == true }.count }
     private var cursors: [String: Cursor] = [:]
+    private var rolloutKeys: [String: String]?
+    private var aliases: [String: String]?
+    fileprivate var localTimeZoneID: String?
+    fileprivate var localDays: [String: Usage]?
+    fileprivate var revision: UInt64?
+    fileprivate var lastImportedAt: Date?
+    var forkCount: Int { cursors.values.filter { $0.forked }.count }
+    var openTurns: Int { cursors.values.filter { $0.turnOpen && !$0.forked }.count }
     public private(set) var skippedRecords = 0
     public init() {}
-    public static func day(_ date: Date) -> String {
-        String(date.formatted(.iso8601.year().month().day().dateSeparator(.dash)).prefix(10))
+    public static func day(_ date: Date, in timeZone: TimeZone = .gmt) -> String {
+        date.formatted(Date.ISO8601FormatStyle(timeZone: timeZone).year().month().day().dateSeparator(.dash))
     }
 
-    private static let typeMarker = Data("\"type\":\"".utf8)
-    private static let payloadMarker = Data("\"payload\":{\"type\":\"".utf8)
-    private static let eventType = Data("\"type\":\"event_msg\"".utf8)
-    private static let commonIgnored = ["response_item", "turn_context", "compacted"].map {
-        Data("\"type\":\"\($0)\"".utf8)
+    private static func filenameKey(_ filename: String) -> String {
+        Data(Self.anonymousID(filename).prefix(16)).base64EncodedString()
     }
-    private static let trackedEvents: Set<String> = [
-        "token_count", "task_started", "task_complete", "task_failed", "turn_aborted", "error"
-    ]
-    private static let trackedMarkers = trackedEvents.map { Data("\"type\":\"\($0)\"".utf8) }
+
+    fileprivate mutating func normalizeLegacyKeys() {
+        for key in cursors.keys.filter({ $0.hasPrefix("rollout-") && $0.hasSuffix(".jsonl") }) {
+            guard let legacy = cursors.removeValue(forKey: key) else { continue }
+            let anonymous = Self.filenameKey(key)
+            if cursors[anonymous].map({ $0.offset < legacy.offset }) ?? true { cursors[anonymous] = legacy }
+        }
+    }
+
+    private mutating func indexExistingRollouts() {
+        guard rolloutKeys == nil else { return }
+        var index: [String: String] = [:]
+        for (key, cursor) in cursors.sorted(by: { $0.key < $1.key }) {
+            guard let hash = cursor.rolloutHash?.base64EncodedString() else { continue }
+            if let existing = index[hash], let previous = cursors[existing], previous.offset >= cursor.offset { continue }
+            index[hash] = key
+        }
+        rolloutKeys = index
+    }
+
+    private static let timestampPrefix = Data(#"{"timestamp":""#.utf8)
+    private static let rootTypePrefix = Data(#"","type":""#.utf8)
+    private static let eventType = Data(#"event_msg","payload":{"type":""#.utf8)
+    private static let ignoredTypes = ["response_item", "turn_context", "compacted"].map { Data("\($0)\"".utf8) }
+    private static let trackedEvents = ["token_count", "task_started", "task_complete", "task_failed", "turn_aborted", "error"]
+        .map { Data("\($0)\"".utf8) }
+
+    private static func knownUnrelated(_ line: Data) -> Bool {
+        // This is a fast path for Codex's canonical compact header. JSON with different key order
+        // or whitespace goes through the typed projection, which never decodes message bodies.
+        let prefix = line.prefix(320)
+        guard prefix.starts(with: timestampPrefix),
+              let quote = prefix.dropFirst(timestampPrefix.count).firstIndex(of: 34) else { return false }
+        let header = prefix.suffix(from: quote)
+        guard header.starts(with: rootTypePrefix) else { return false }
+        let rootType = header.dropFirst(rootTypePrefix.count)
+        if ignoredTypes.contains(where: { rootType.starts(with: $0) }) { return true }
+        guard rootType.starts(with: eventType) else { return false }
+        let event = rootType.dropFirst(eventType.count)
+        guard event.contains(34), !event.prefix(while: { $0 != 34 }).contains(92) else { return false }
+        return !trackedEvents.contains(where: { event.starts(with: $0) })
+    }
+
+    private static func anonymousID(_ id: String) -> Data {
+        Data(SHA256.hash(data: Data(id.utf8)))
+    }
 
     public func summary(from start: String? = nil, through end: String? = nil) -> Usage {
         days.reduce(into: Usage()) { result, item in
@@ -76,74 +258,86 @@ public struct Ledger: Equatable, Codable, Sendable {
             result.add(item.value)
         }
     }
-    // Called with a complete newline-delimited record. Never store message contents.
+    // Called only with a complete newline-delimited record.
     mutating func apply(_ line: Data, cursor: inout Cursor) {
-        // Codex emits compact JSON with the root type before the payload. Drop known non-metric records
-        // before materializing their potentially large message fields.
-        let prefix = line.prefix(320)
-        if let firstType = prefix.range(of: Self.typeMarker)?.lowerBound {
-            let typeAndPayload = prefix.suffix(from: firstType)
-            if Self.commonIgnored.contains(where: { typeAndPayload.starts(with: $0) }) { return }
-            if typeAndPayload.starts(with: Self.eventType),
-               let payload = prefix.suffix(from: firstType + Self.eventType.count).range(of: Self.payloadMarker),
-               let quote = prefix.suffix(from: payload.upperBound).firstIndex(of: 34),
-               !Self.trackedMarkers.contains(where: { prefix[(payload.upperBound - Self.typeMarker.count)...quote].elementsEqual($0) }) { return }
-        }
-        guard let root = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any], let type = root["type"] as? String, let payload = root["payload"] as? [String: Any] else { skippedRecords += 1; return }
-        if type == "session_meta" {
-            if payload["forked_from_id"] is String || payload["forkedFromId"] is String { cursor.forked = true }
+        guard !cursor.forked, !Self.knownUnrelated(line) else { return }
+        guard let record = try? JSONDecoder().decode(RolloutRecord.self, from: line) else {
+            skippedRecords += 1
             return
         }
-        guard !cursor.forked, type == "event_msg", let event = payload["type"] as? String else { return }
-        guard Self.trackedEvents.contains(event) else { return }
-        guard let raw = root["timestamp"] as? String, raw.count >= 10 else { skippedRecords += 1; return }
+        if record.isMetadata {
+            cursor.forked = record.isFork
+            return
+        }
+        guard let kind = record.kind, let raw = record.timestamp else { return }
         guard let date = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw))
-            ?? (try? Date.ISO8601FormatStyle().parse(raw)) else { skippedRecords += 1; return }
-        let key = Self.day(date); var u = Usage()
-        switch event {
-        case "token_count":
-            guard let info = payload["info"] as? [String: Any] else { return }
-            guard let rawTotal = info["total_token_usage"] as? [String: Any], let current = Usage.tokens(rawTotal) else { skippedRecords += 1; return }
-            let previous = cursor.cumulative ?? Usage()
-            cursor.cumulative = current
-            guard let increment = current.delta(from: previous), let lastRaw = info["last_token_usage"] as? [String: Any], let last = Usage.tokens(lastRaw) else { skippedRecords += 1; return }
-            if increment.total == 0 { return }
-            // Refuse ambiguous cumulative jumps, inherited usage, and resets rather than inventing consumption.
-            guard increment == last else { skippedRecords += 1; return }
-            u = increment
-        case "task_started":
-            cursor.turnOpen = true
-            cursor.terminalError = nil
+            ?? (try? Date.ISO8601FormatStyle().parse(raw)) else {
+            skippedRecords += 1
             return
-        case "error":
-            if cursor.turnOpen, payload["will_retry"] as? Bool == false { cursor.terminalError = true }
-            return
-        case "task_complete":
-            guard cursor.turnOpen else { return }; cursor.turnOpen = false
-            if let status = payload["status"] as? String {
-                if status == "completed" { u.completed = 1 } else if status == "failed" { u.failed = 1 } else if status == "interrupted" { u.interrupted = 1 } else { u.unknown = 1 }
-            } else if cursor.terminalError == true || (payload["error"] != nil && !(payload["error"] is NSNull)) {
-                u.failed = 1
-            } else if payload["error"] is NSNull || (payload["last_agent_message"] as? String)?.isEmpty == false {
-                u.completed = 1
-            } else {
-                u.unknown = 1
-            }
-            cursor.terminalError = nil
-        case "task_failed": guard cursor.turnOpen else { return }; cursor.turnOpen = false; u.failed = 1
-        case "turn_aborted":
-            guard cursor.turnOpen else { return }
-            cursor.turnOpen = false
-            if cursor.terminalError == true || (payload["error"] != nil && !(payload["error"] is NSNull)) {
-                u.failed = 1
-            } else {
-                u.interrupted = 1
-            }
-            cursor.terminalError = nil
-        default: return
         }
-        days[key, default: Usage()].add(u)
+        let key = Self.day(date)
+        let turn = record.turnID.map(Self.anonymousID)
+        var usage = Usage()
+        switch kind {
+        case .tokenCount:
+            guard let counters = record.counters else { return }
+            let current = counters.total.usage
+            let previous = cursor.cumulative ?? Usage()
+            if current == previous { return }
+            // A replayed older event or a reset cannot move the high-water mark backwards.
+            // Wait for a subsequent verifiable delta and surface the unaccounted interval.
+            guard cursor.lastTokenDate.map({ date >= $0 }) ?? true,
+                  let increment = current.delta(from: previous) else {
+                skippedRecords += 1
+                return
+            }
+            cursor.cumulative = current
+            cursor.lastTokenDate = date
+            guard increment == counters.last.usage else {
+                skippedRecords += 1
+                return
+            }
+            usage = increment
+        case .taskStarted:
+            if let turn, turn == cursor.lastClosedTurn || (cursor.turnOpen && turn == cursor.turnHash) { return }
+            if cursor.turnOpen { usage.unknown = 1 }
+            cursor.turnOpen = true
+            cursor.turnHash = turn
+            cursor.terminalError = nil
+        case .error:
+            if cursor.turnOpen, Self.matches(turn, cursor: cursor), record.willRetry == false {
+                cursor.terminalError = true
+            }
+            return
+        case .taskComplete, .taskFailed, .turnAborted:
+            guard cursor.turnOpen, Self.matches(turn, cursor: cursor) else { return }
+            cursor.turnOpen = false
+            cursor.lastClosedTurn = turn ?? cursor.turnHash
+            cursor.turnHash = nil
+            if kind == .taskFailed || record.status == "failed" || cursor.terminalError == true || record.hasError {
+                usage.failed = 1
+            } else if kind == .turnAborted || record.status == "interrupted" {
+                usage.interrupted = 1
+            } else if record.status == "completed" || (record.status == nil && record.hasExplicitSuccess) {
+                usage.completed = 1
+            } else {
+                usage.unknown = 1
+            }
+            cursor.terminalError = nil
+        }
+        guard usage != Usage() else { return }
+        days[key, default: Usage()].add(usage)
+        if let zone = localTimeZoneID.flatMap(TimeZone.init(identifier:)) {
+            localDays?[Self.day(date, in: zone), default: Usage()].add(usage)
+        }
     }
+
+    private static func matches(_ turn: Data?, cursor: Cursor) -> Bool {
+        if let turn, turn == cursor.lastClosedTurn { return false }
+        guard let turn, let active = cursor.turnHash else { return true }
+        return turn == active
+    }
+
     // Compare both ends of the committed prefix, never the incomplete trailing line.
     private func fingerprint(_ handle: FileHandle, offset: UInt64) throws -> Data {
         let count = min(512, Int(clamping: offset))
@@ -158,49 +352,86 @@ public struct Ledger: Equatable, Codable, Sendable {
         return Data(SHA256.hash(data: sample))
     }
 
-    private func sessionHash(_ handle: FileHandle) throws -> Data? {
+    private func rolloutIdentity(_ handle: FileHandle) throws -> (session: Data, rollout: Data)? {
         try handle.seek(toOffset: 0)
-        guard let bytes = try handle.read(upToCount: 65_536), let end = bytes.firstIndex(of: 10),
-              let meta = try? JSONSerialization.jsonObject(with: bytes.prefix(upTo: end)) as? [String: Any],
-              meta["type"] as? String == "session_meta",
-              let payload = meta["payload"] as? [String: Any],
-              let id = payload["id"] as? String, !id.isEmpty else { return nil }
-        return Data(SHA256.hash(data: Data(id.utf8)))
+        var bytes = Data()
+        while bytes.count < 1_048_576 {
+            guard let chunk = try handle.read(upToCount: min(8_192, 1_048_576 - bytes.count)), !chunk.isEmpty else { return nil }
+            if let end = chunk.firstIndex(of: 10) {
+                bytes.append(chunk.prefix(upTo: end))
+                guard let meta = try? JSONDecoder().decode(RolloutRecord.self, from: bytes),
+                      meta.isMetadata, let id = meta.sessionID, !id.isEmpty else { return nil }
+                let session = Self.anonymousID(id)
+                // Codex thread revert preserves the thread ID and creates a new rollout generation.
+                // The creation timestamp in canonical metadata survives moves and renamed copies.
+                let rollout = meta.sessionCreatedAt.map { Self.anonymousID(id + "\u{0}" + $0) } ?? session
+                return (session, rollout)
+            }
+            bytes.append(chunk)
+        }
+        return nil
     }
 
     public mutating func ingest(_ url: URL) throws {
-        try ingest(url, metadata: nil)
-    }
-
-    mutating func ingest(_ url: URL, metadata: URLResourceValues?) throws {
         let filename = url.lastPathComponent
         guard filename.hasPrefix("rollout-"), url.pathExtension == "jsonl" else { return }
-        var key = Data(SHA256.hash(data: Data(filename.utf8)).prefix(16)).base64EncodedString()
-        var cursor = cursors[key] ?? cursors[filename] ?? Cursor()
-        if let metadata, let modified = metadata.contentModificationDate,
-           modified == cursor.modified, metadata.fileSize == Int(exactly: cursor.offset),
-           cursor.fingerprint != nil, cursor.conflict != true { return }
+        let filenameKey = Self.filenameKey(filename)
+        let preferredKey = aliases?[filenameKey] ?? filenameKey
+        if let known = cursors[preferredKey]?.fileStamps,
+           known.contains(try LocalStore.stamp(at: url)) { return }
 
         let file = try LocalStore.openPrivateRegularFile(url)
         defer { try? file.handle.close() }
-        // Keep separate checkpoints if two distinct sessions share a filename.
-        if let previous = cursor.sessionHash, let current = try sessionHash(file.handle), previous != current {
-            key += "." + current.base64EncodedString()
-            cursor = cursors[key] ?? Cursor()
+        let identity = try rolloutIdentity(file.handle)
+        var key = preferredKey
+        var cursor = cursors[key] ?? cursors[filename] ?? Cursor()
+
+        if let identity {
+            indexExistingRollouts()
+            let hash = identity.rollout.base64EncodedString()
+            if let existing = rolloutKeys?[hash] {
+                key = existing
+                cursor = cursors[key] ?? Cursor()
+            } else if cursor.rolloutHash.map({ $0 != identity.rollout }) ??
+                        cursor.sessionHash.map({ $0 != identity.session }) ?? false {
+                // A genuinely new rollout can replace a file while keeping its filename.
+                key = filenameKey + "." + hash
+                cursor = cursors[key] ?? Cursor()
+            }
+            cursor.sessionHash = identity.session
+            cursor.rolloutHash = identity.rollout
+            rolloutKeys?[hash] = key
+            if key != filenameKey {
+                if aliases == nil { aliases = [:] }
+                aliases?[filenameKey] = key
+            } else {
+                aliases?.removeValue(forKey: filenameKey)
+            }
+        } else if cursor.sessionHash != nil {
+            // A truncated metadata line is not enough evidence to substitute a new rollout.
+            cursor.conflict = true
+            cursor.remember(file.stamp)
+            cursors[key] = cursor
+            return
         }
+
         if cursor.offset > 0 {
             let shorter = file.size < cursor.offset
             let changed = try !shorter && cursor.fingerprint != nil &&
                 fingerprint(file.handle, offset: cursor.offset) != cursor.fingerprint
             if shorter || changed {
                 cursor.conflict = true
+                cursor.remember(file.stamp)
                 cursors[key] = cursor
                 return
             }
         }
         cursor.conflict = nil
-        cursor.modified = metadata?.contentModificationDate
-        if cursor.sessionHash == nil, file.size > 0 { cursor.sessionHash = try sessionHash(file.handle) }
+        cursor.modified = nil
+        cursor.remember(file.stamp)
+        var additions = Ledger()
+        additions.localTimeZoneID = localTimeZoneID ?? TimeZone.current.identifier
+        additions.localDays = [:]
         let initialOffset = cursor.offset
         if file.size > cursor.offset {
             try file.handle.seek(toOffset: cursor.offset)
@@ -226,7 +457,10 @@ public struct Ledger: Equatable, Codable, Sendable {
                         let end = newline ?? chunk.endIndex
                         if !dropping {
                             if pending.count + (end - start) > 1_048_576 {
-                                pending.removeAll(keepingCapacity: false)
+                                if pending.count < 320 {
+                                    pending.append(contentsOf: chunk[start..<min(end, start + 320 - pending.count)])
+                                }
+                                if pending.count > 320 { pending = Data(pending.prefix(320)) }
                                 dropping = true
                             } else {
                                 pending.append(contentsOf: chunk[start..<end])
@@ -235,9 +469,9 @@ public struct Ledger: Equatable, Codable, Sendable {
                         position += UInt64(end - start)
                         guard let newline else { break }
                         if dropping {
-                            skippedRecords += 1
+                            if !Self.knownUnrelated(pending) { additions.skippedRecords += 1 }
                         } else if !pending.isEmpty {
-                            apply(pending, cursor: &cursor)
+                            additions.apply(pending, cursor: &cursor)
                         }
                         pending.removeAll(keepingCapacity: true)
                         dropping = false
@@ -256,12 +490,26 @@ public struct Ledger: Equatable, Codable, Sendable {
         if cursor.offset > 0, cursor.offset != initialOffset || cursor.fingerprint == nil {
             cursor.fingerprint = try fingerprint(file.handle, offset: cursor.offset)
         }
+        let afterRead = try LocalStore.stamp(for: file.handle.fileDescriptor)
+        guard afterRead == file.stamp || (afterRead.size > file.stamp.size
+            && afterRead.device == file.stamp.device && afterRead.inode == file.stamp.inode) else {
+            throw POSIXError(.EAGAIN)
+        }
         if key != filename { cursors.removeValue(forKey: filename) }
         cursors[key] = cursor
+        for (day, usage) in additions.days { days[day, default: Usage()].add(usage) }
+        if let localized = additions.localDays, !localized.isEmpty {
+            if localDays == nil { localDays = [:] }
+            localTimeZoneID = additions.localTimeZoneID
+            for (day, usage) in localized { localDays?[day, default: Usage()].add(usage) }
+        }
+        skippedRecords += additions.skippedRecords
     }
 }
 
 public enum LocalStore {
+    private static let currentLedgerVersion = 2
+
     public static func directory() throws -> URL {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let path = home.appendingPathComponent("Library/Application Support/MacMonitor", isDirectory: true)
@@ -277,18 +525,41 @@ public enum LocalStore {
         guard rv.isDirectory == true, rv.isSymbolicLink != true else { throw CocoaError(.fileWriteInvalidFileName) }
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
     }
-    static func openPrivateRegularFile(_ url: URL) throws -> (handle: FileHandle, size: UInt64) {
+    static func stamp(at url: URL) throws -> RolloutFileStamp {
+        var metadata = stat()
+        guard lstat(url.path, &metadata) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return try validatedStamp(metadata)
+    }
+
+    static func stamp(for descriptor: Int32) throws -> RolloutFileStamp {
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return try validatedStamp(metadata)
+    }
+
+    private static func validatedStamp(_ metadata: stat) throws -> RolloutFileStamp {
+        guard (metadata.st_mode & S_IFMT) == S_IFREG, metadata.st_uid == getuid(), metadata.st_size >= 0 else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        return RolloutFileStamp(metadata)
+    }
+
+    static func openPrivateRegularFile(_ url: URL) throws -> (handle: FileHandle, size: UInt64, stamp: RolloutFileStamp) {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        var metadata = stat()
-        guard fstat(fd, &metadata) == 0, (metadata.st_mode & S_IFMT) == S_IFREG,
-              metadata.st_uid == getuid(), metadata.st_size >= 0 else {
+        do {
+            let stamp = try stamp(for: fd)
+            return (FileHandle(fileDescriptor: fd, closeOnDealloc: true), stamp.size, stamp)
+        } catch {
             close(fd)
-            throw CocoaError(.fileReadNoPermission)
+            throw error
         }
-        return (FileHandle(fileDescriptor: fd, closeOnDealloc: true), UInt64(metadata.st_size))
     }
 
     public static func load<T: Decodable>(_ type: T.Type, from url: URL) throws -> T? {
@@ -301,79 +572,210 @@ public enum LocalStore {
         }
     }
     public static func save<T: Encodable>(_ value: T, to url: URL) throws {
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-        try encoder.encode(value).write(to: url, options: [.atomic])
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try writePrivate(encode(value), to: url)
     }
+
+    private static func encode<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(value)
+    }
+
+    private static func writePrivate(_ data: Data, to url: URL) throws {
+        let temporary = url.deletingLastPathComponent().appendingPathComponent("." + UUID().uuidString)
+        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer {
+            try? file.close()
+            unlink(temporary.path)
+        }
+        try file.write(contentsOf: data)
+        guard fsync(descriptor) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try file.close()
+        guard rename(temporary.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
+    private static func withUsageLock<T>(in folder: URL, _ operation: () throws -> T) throws -> T {
+        let path = folder.appendingPathComponent("usage.lock")
+        let lock = open(path.path, O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_RDWR | O_NONBLOCK, 0o600)
+        guard lock >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(lock) }
+        _ = try stamp(for: lock)
+        while flock(lock, LOCK_EX) == -1 {
+            guard errno == EINTR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        return try operation()
+    }
+
     public static func refreshUsage() throws -> UsageSummary {
         let folder = try directory()
-        let lock = open(folder.appendingPathComponent("usage.lock").path, O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_RDWR | O_NONBLOCK, 0o600)
-        guard lock >= 0 else { throw CocoaError(.fileWriteNoPermission) }
-        defer { close(lock) }
-        var metadata = stat()
-        guard fstat(lock, &metadata) == 0, (metadata.st_mode & S_IFMT) == S_IFREG,
-              metadata.st_uid == getuid(), flock(lock, LOCK_EX) == 0 else {
-            throw CocoaError(.fileWriteNoPermission)
-        }
-        let location = folder.appendingPathComponent("usage.json")
-        return try updateLedger(at: location) { ledger in
-            let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
-            let values = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard values.isDirectory == true, values.isSymbolicLink != true else {
-                throw CocoaError(.fileReadNoPermission)
+        return try withUsageLock(in: folder) {
+            let location = folder.appendingPathComponent("usage.json")
+            var unreadableRollouts = 0
+            var summary = try updateLedger(at: location) { ledger in
+                let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+                let values = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values.isDirectory == true, values.isSymbolicLink != true else {
+                    throw CocoaError(.fileReadNoPermission)
+                }
+                unreadableRollouts = try importUsage(root: root, ledger: &ledger)
             }
-            try importUsage(root: root, ledger: &ledger)
+            summary.unreadableRollouts = unreadableRollouts
+            return summary
         }
+    }
+
+    /// Clears Mac Monitor's primary and recovery copies. The original Codex rollouts are untouched.
+    public static func clearUsage() throws {
+        try clearUsage(in: directory())
+    }
+
+    static func clearUsage(in folder: URL) throws {
+        try withUsageLock(in: folder) {
+            let location = folder.appendingPathComponent("usage.json")
+            let backupURL = folder.appendingPathComponent("usage-backup.json")
+            let previous = try max(readCopy(at: location).value?.revision ?? 0,
+                                   readCopy(at: backupURL).value?.revision ?? 0)
+            guard previous < UInt64.max else { throw CocoaError(.fileWriteUnknown) }
+            var empty = Ledger()
+            empty.version = currentLedgerVersion
+            empty.revision = previous + 1
+            let bytes = try encode(empty)
+            try writePrivate(bytes, to: backupURL)
+            try writePrivate(bytes, to: location)
+        }
+    }
+
+    private enum LedgerCopy {
+        case missing, damaged, available(Ledger)
+
+        var value: Ledger? {
+            if case let .available(ledger) = self { return ledger }
+            return nil
+        }
+    }
+
+    private struct LedgerVersion: Decodable { let version: Int }
+
+    private static func readCopy(at url: URL) throws -> LedgerCopy {
+        do {
+            guard let ledger = try load(Ledger.self, from: url) else { return .missing }
+            // An older binary must not roll a future ledger back to a format it knows.
+            guard (1...currentLedgerVersion).contains(ledger.version) else { throw CocoaError(.fileReadUnsupportedScheme) }
+            guard (0...1_000_000_000_000).contains(ledger.skippedRecords), ledger.days.values.allSatisfy(validTotals),
+                  ledger.localDays?.values.allSatisfy(validTotals) ?? true else { return .damaged }
+            return .available(ledger)
+        } catch is DecodingError {
+            // Future formats may remove fields required by the current decoder.
+            if let header = try? load(LedgerVersion.self, from: url), !(1...currentLedgerVersion).contains(header.version) {
+                throw CocoaError(.fileReadUnsupportedScheme)
+            }
+            return .damaged
+        }
+    }
+
+    private static func validTotals(_ value: Usage) -> Bool {
+        let maximum: Int64 = 1_000_000_000_000_000
+        return [value.input, value.output, value.completed, value.failed, value.interrupted, value.unknown]
+            .allSatisfy { (0...maximum).contains($0) }
+            && (0...value.input).contains(value.cached) && (0...value.output).contains(value.reasoning)
+    }
+
+    private static func latestLedger(primary: LedgerCopy, backup: LedgerCopy) throws -> Ledger? {
+        if let old = primary.value {
+            if let saved = backup.value, (saved.revision ?? 0) > (old.revision ?? 0) { return saved }
+            return old
+        }
+        if let saved = backup.value { return saved }
+        if case .missing = primary, case .missing = backup { return nil }
+        throw CocoaError(.fileReadCorruptFile)
     }
 
     static func updateLedger(at location: URL, update: (inout Ledger) throws -> Void) throws -> UsageSummary {
-        let backup = location.deletingLastPathComponent().appendingPathComponent("usage-backup.json")
-        var original: Ledger?
-        var restored = false
-        do {
-            original = try load(Ledger.self, from: location)
-        } catch is DecodingError {
-            guard let copy = try load(Ledger.self, from: backup) else { throw CocoaError(.fileReadCorruptFile) }
-            original = copy
-            restored = true
-        }
-        if original == nil, let copy = try load(Ledger.self, from: backup) {
-            original = copy
-            restored = true
-        }
+        let backupURL = location.deletingLastPathComponent().appendingPathComponent("usage-backup.json")
+        let primary = try readCopy(at: location)
+        let backup = try readCopy(at: backupURL)
+        let original = try latestLedger(primary: primary, backup: backup)
+        let restored = original != nil && original != primary.value
         var ledger = original ?? Ledger()
-        guard ledger.version == 1 else { throw CocoaError(.fileReadCorruptFile) }
+        ledger.normalizeLegacyKeys()
+        ledger.version = currentLedgerVersion
         try update(&ledger)
-        if restored || ledger != original {
-            try save(ledger, to: location)
+        if ledger != original {
+            let previous = ledger.revision ?? 0
+            guard previous < UInt64.max else { throw CocoaError(.fileWriteUnknown) }
+            ledger.revision = previous + 1
+            ledger.lastImportedAt = Date()
         }
-        let summary = UsageSummary(ledger, restored: restored)
-        if ledger != original || !FileManager.default.fileExists(atPath: backup.path) {
-            try save(ledger, to: backup)
+        if primary.value != ledger || backup.value != ledger {
+            let data = try encode(ledger)
+            // Stage the newest complete state first. Recovery compares revisions if the second
+            // atomic rename was interrupted, so archived/deleted source logs are not needed.
+            if backup.value != ledger { try writePrivate(data, to: backupURL) }
+            if primary.value != ledger { try writePrivate(data, to: location) }
         }
-        return summary
+        return UsageSummary(ledger, restored: restored)
     }
 
-    public static func importUsage(root: URL, ledger: inout Ledger) throws {
+    public static func loadUsageAnalysis() throws -> UsageAnalysis? {
+        let folder = try directory()
+        let primary = try readCopy(at: folder.appendingPathComponent("usage.json"))
+        let backup = try readCopy(at: folder.appendingPathComponent("usage-backup.json"))
+        return try latestLedger(primary: primary, backup: backup).map(UsageAnalysis.init)
+    }
+
+    @discardableResult
+    public static func importUsage(root: URL, ledger: inout Ledger) throws -> Int {
+        var unreadable = 0
+        let manager = FileManager.default
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isRegularFileKey]
         for sub in ["sessions", "archived_sessions"] {
             let base = root.appendingPathComponent(sub, isDirectory: true)
-            guard FileManager.default.fileExists(atPath: base.path) else { continue }
+            guard manager.fileExists(atPath: base.path) else { continue }
             guard try base.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { continue }
-            let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
-            guard let files = FileManager.default.enumerator(at: base, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+            guard let files = manager.enumerator(
+                at: base, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                errorHandler: { _, _ in unreadable += 1; return true }
+            ) else { unreadable += 1; continue }
             for case let url as URL in files {
-                let metadata = try url.resourceValues(forKeys: keys)
-                if metadata.isSymbolicLink == true { files.skipDescendants(); continue }
-                if url.pathExtension == "jsonl", url.lastPathComponent.hasPrefix("rollout-") {
-                    do {
-                        try ledger.ingest(url, metadata: metadata)
-                    } catch let error as POSIXError where error.code == .ENOENT {
-                        // Codex can move an active rollout to the archive while enumeration is in progress.
-                        continue
+                do {
+                    let metadata = try url.resourceValues(forKeys: keys)
+                    if metadata.isSymbolicLink == true { files.skipDescendants(); continue }
+                    if metadata.isRegularFile == true,
+                       url.pathExtension == "jsonl", url.lastPathComponent.hasPrefix("rollout-") {
+                        try ledger.ingest(url)
                     }
+                } catch let error as POSIXError where error.code == .ENOENT {
+                    // An active rollout can move into archived_sessions during enumeration.
+                    continue
+                } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                    continue
+                } catch {
+                    unreadable += 1
                 }
             }
         }
+        return unreadable
+    }
+
+}
+
+/// Local analytics. This contains daily aggregates but no import checkpoints or identifiers.
+public struct UsageAnalysis: Sendable {
+    public let days: [String: Usage]
+    public let localDays: [String: Usage]
+    public let localTimeZoneID: String?
+    public let lastImportedAt: Date?
+    public let hasLegacyUTCTotals: Bool
+
+    init(_ ledger: Ledger) {
+        days = ledger.days
+        localDays = ledger.localDays ?? [:]
+        localTimeZoneID = ledger.localTimeZoneID
+        lastImportedAt = ledger.lastImportedAt
+        let localized = localDays.values.reduce(into: Usage()) { $0.add($1) }
+        hasLegacyUTCTotals = localized != ledger.summary()
     }
 }
 
@@ -390,9 +792,16 @@ public struct UsageSummary: Codable, Sendable {
     public let daily: [Int64]
     public let conflicts: Int
     public let restored: Bool
+    public let refreshedAt: Date?
+    public let unattributedForks: Int?
+    public let openTurns: Int?
+    public fileprivate(set) var unreadableRollouts: Int?
 
     public init(_ ledger: Ledger, now: Date = Date(), restored: Bool = false) {
         self.restored = restored
+        refreshedAt = now
+        unattributedForks = ledger.forkCount
+        openTurns = ledger.openTurns
         conflicts = ledger.conflicts
         daily = (0..<30).reversed().map { ago in
             ledger.days[Ledger.day(now.addingTimeInterval(-Double(ago) * 86_400))]?.total ?? 0
