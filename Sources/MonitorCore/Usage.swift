@@ -593,14 +593,20 @@ public struct Ledger: Equatable, Codable, Sendable {
     }
 
     mutating func ingest(_ url: URL, seenAt: Date, receiptBatch: NativeReceiptBatch? = nil) throws {
-        let filename = url.lastPathComponent
-        guard filename.hasPrefix("rollout-"), url.pathExtension == "jsonl" else { return }
+        guard url.pathExtension == "jsonl" else { return }
+        try ingest(filename: url.lastPathComponent, seenAt: seenAt, receiptBatch: receiptBatch,
+                   stamp: { try LocalStore.stamp(at: url) }, open: { try LocalStore.openPrivateRegularFile(url) })
+    }
+
+    mutating func ingest(filename: String, seenAt: Date, receiptBatch: NativeReceiptBatch?,
+                         stamp: () throws -> RolloutFileStamp, open: () throws -> LocalStore.OpenedFile) throws {
+        guard filename.hasPrefix("rollout-"), filename.hasSuffix(".jsonl") else { return }
         let filenameKey = Self.filenameKey(filename)
         let preferredKey = aliases?[filenameKey] ?? filenameKey
         if let known = cursors[preferredKey]?.fileStamps,
-           known.contains(try LocalStore.stamp(at: url)) { return }
+           known.contains(try stamp()) { return }
 
-        let file = try LocalStore.openPrivateRegularFile(url)
+        let file = try open()
         defer { try? file.handle.close() }
         let identity = try rolloutIdentity(file.handle)
         var key = preferredKey
@@ -810,18 +816,25 @@ public enum LocalStore {
         return try validatedStamp(metadata)
     }
 
-    private static func validatedStamp(_ metadata: stat) throws -> RolloutFileStamp {
+    static func validatedStamp(_ metadata: stat) throws -> RolloutFileStamp {
         guard (metadata.st_mode & S_IFMT) == S_IFREG, metadata.st_uid == getuid(), metadata.st_size >= 0 else {
             throw CocoaError(.fileReadNoPermission)
         }
         return RolloutFileStamp(metadata)
     }
 
-    static func openPrivateRegularFile(_ url: URL) throws -> (handle: FileHandle, size: UInt64, stamp: RolloutFileStamp) {
+    typealias OpenedFile = (handle: FileHandle, size: UInt64, stamp: RolloutFileStamp)
+
+    static func openPrivateRegularFile(_ url: URL) throws -> OpenedFile {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        return try adoptPrivateRegularFile(fd)
+    }
+
+    /// Consumes the descriptor on both success and failure.
+    static func adoptPrivateRegularFile(_ fd: Int32) throws -> OpenedFile {
         do {
             let stamp = try stamp(for: fd)
             return (FileHandle(fileDescriptor: fd, closeOnDealloc: true), stamp.size, stamp)
@@ -897,6 +910,30 @@ public enum LocalStore {
             }
             summary.unreadableRollouts = unreadableRollouts
             return summary
+        }
+    }
+
+    /// Refresh only the listed relative file events, leaving recovery and history
+    /// unchanged when the batch exceeds the supported bound.
+    public static func refreshUsage(changedRollouts: [String]) throws -> RolloutDeltaRefresh {
+        guard changedRollouts.count <= maximumRolloutDeltaPaths else {
+            return RolloutDeltaRefresh(summary: nil, outcome: .fullScanRequired)
+        }
+        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+        return try refreshUsage(changedRollouts: changedRollouts, root: root, folder: directory())
+    }
+
+    static func refreshUsage(changedRollouts: [String], root: URL, folder: URL) throws -> RolloutDeltaRefresh {
+        guard changedRollouts.count <= maximumRolloutDeltaPaths else {
+            return RolloutDeltaRefresh(summary: nil, outcome: .fullScanRequired)
+        }
+        return try withUsageLock(in: folder) {
+            var outcome = RolloutDeltaResult()
+            var summary = try updateUsageDatabase(in: folder) { ledger, batch in
+                outcome = try importChangedUsage(root: root, relativePaths: changedRollouts, ledger: &ledger, receiptBatch: batch)
+            }
+            summary.unreadableRollouts = outcome.unreadableRollouts
+            return RolloutDeltaRefresh(summary: summary, outcome: outcome)
         }
     }
 
@@ -1035,9 +1072,9 @@ public enum LocalStore {
         return revision + 1
     }
 
-    private static func readDatabase(at url: URL) throws -> DatabaseReplica {
+    private static func readDatabase(at url: URL, readOnlySnapshot: Bool = false) throws -> DatabaseReplica {
         do {
-            let database = try ReceiptDatabase(url: url)
+            let database = try ReceiptDatabase(url: url, readOnlySnapshot: readOnlySnapshot)
             let row = try database.state()
             let decoder = JSONDecoder()
             guard let header = try? decoder.decode(LedgerVersion.self, from: row.payload) else {
@@ -1081,6 +1118,47 @@ public enum LocalStore {
 
     private static func databaseURLs(in folder: URL) -> (primary: URL, mirror: URL) {
         (folder.appendingPathComponent("usage.sqlite"), folder.appendingPathComponent("usage-backup.sqlite"))
+    }
+
+    /// Reads one coherent on-disk revision. This API does not import, migrate, repair, or write.
+    /// A nil result means that no SQLite ledger has been established at the supplied folder.
+    public static func exportUsageReceipts(in folder: URL, from firstUTCDay: String, through lastUTCDay: String,
+                                           maximumReceiptsPerDay: Int = 512) throws -> UsageReceiptExport? {
+        let days = try UsageReceiptExport.utcDays(from: firstUTCDay, through: lastUTCDay)
+        guard (1...4_096).contains(maximumReceiptsPerDay) else { throw UsageReceiptExportError.invalidReceiptLimit }
+        guard folder.isFileURL else { throw UsageReceiptExportError.unavailableDatabase }
+        do {
+            let urls = databaseURLs(in: folder)
+            let primary = try readDatabase(at: urls.primary, readOnlySnapshot: true)
+            let mirror = try readDatabase(at: urls.mirror, readOnlySnapshot: true)
+            guard let selected = try newestDatabase(primary, mirror) else {
+                guard !FileManager.default.fileExists(atPath: markerURL(in: folder).path) else {
+                    throw ReceiptDatabaseError.damaged
+                }
+                return nil
+            }
+            guard let revision = selected.ledger.revision else { throw ReceiptDatabaseError.damaged }
+            let rows = try selected.database.readExportRows(days: days, maximumPerDay: maximumReceiptsPerDay)
+            let slices = try days.map { day -> UsageReceiptExport.Day in
+                let totals = UsageReceiptExport.Amounts(selected.ledger.days[day] ?? Usage())
+                let receipts = rows.receipts[day] ?? []
+                let exported = try receipts.reduce(UsageReceiptExport.Amounts()) { try $0.adding($1.amounts) }
+                guard exported.isCovered(by: totals) else { throw ReceiptDatabaseError.damaged }
+
+                let coverage: UsageReceiptExport.Coverage
+                if rows.limitedDays.contains(day) { coverage = .receiptLimit }
+                else if rows.scanLimited { coverage = .scanLimit }
+                else if exported == totals { coverage = .complete }
+                else { coverage = .uncoveredHistory }
+                return .init(utcDay: day, ledgerAmounts: totals, exportedAmounts: exported,
+                             coverage: coverage, receipts: receipts)
+            }
+            return UsageReceiptExport(revision: revision, days: slices)
+        } catch ReceiptDatabaseError.unsupportedSchema {
+            throw UsageReceiptExportError.unsupportedDatabase
+        } catch {
+            throw UsageReceiptExportError.unavailableDatabase
+        }
     }
 
     private static let establishedDatabaseRecord = Data("Mac Monitor SQLite ledger v4\n".utf8)
@@ -1165,6 +1243,10 @@ public enum LocalStore {
     static func updateUsageDatabase(in folder: URL, now: Date = Date(),
                                     update: (inout Ledger, NativeReceiptBatch) throws -> Void) throws -> UsageSummary {
         let (primary, mirror, original, restored) = try openUsageDatabases(in: folder) ?? migrateUsageDatabase(in: folder, at: now)
+        // This optional index does not change receipt or ledger data. The exporter
+        // can still use a bounded scan if index creation cannot complete.
+        try? primary.installReceiptExportIndex()
+        try? mirror.installReceiptExportIndex()
         let batch = NativeReceiptBatch(primary: primary, mirror: mirror)
         var ledger = original
         try update(&ledger, batch)

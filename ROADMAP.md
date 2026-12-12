@@ -4,9 +4,9 @@ Mac Monitor currently focuses on local Codex usage, official Codex quota and man
 
 ## Data and multi-Mac
 
-- Validate the private-folder workflow across two physical Macs, including iCloud delay, offline returns, device reinstall and conflicting copies. Snapshots show device-local totals until a privacy-preserving identity scheme can deduplicate copied sessions. Account quotas remain on the signed-in Mac.
+- Validate the private-folder workflow across two physical Macs, including iCloud delay, offline returns, device reinstall and conflicting copies. Snapshots show device-local totals. Verify the optional group subtotal for authenticated, deduplicated Codex receipts on the same physical-device run. Account quotas remain on the signed-in Mac.
 - Evaluate projects, models and accounts as optional analysis dimensions when a reliable source and safe aliases are available.
-- FSEvents reduces process launches and directory scans while the two rollout roots are quiet. Each triggered scan still enumerates both roots and uses file stamps to skip reopening unchanged files. Measure busy-session scans before introducing a persistent per-directory index.
+- FSEvents suppresses quiet scans and selects changed rollout files while sessions are active. Measure busy-session import and periodic reconciliation on larger real histories.
 - The installed ledger uses mirrored SQLite transactions to keep daily totals and dedupe receipts together as the receipt index grows. The pre-upgrade JSON files are preserved for rollback. Keep benchmarking cold imports, active updates and recovery on long histories.
 - Consider LAN, self-hosted and web views after validating the existing server-free workflow. These transports are not implemented.
 - Evaluate Developer ID signing and notarization for prebuilt releases.

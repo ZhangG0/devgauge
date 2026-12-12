@@ -7,10 +7,13 @@
 - Added a separate Dashboard for overview, devices, AI usage, AI performance, network and settings.
 - Expanded private folder snapshots with device aliases and types, hardware-sample time, disk availability and thirty-day local token totals. Added snapshot status, conflict-copy selection, and confirmation before removing a device snapshot.
 - Preserve the selected folder’s last-known device readings through temporary sync failures and show the Codex collection state on each device.
-- Added optional background hardware sampling and adjustable refresh intervals. Device usage remains scoped to the source Mac.
+- Added optional background hardware sampling and adjustable refresh intervals. Device rows show use on the source Mac.
+- Added a separately approved token subtotal that deduplicates verifiable Codex requests from Macs sharing a private folder.
 - Added menu bar metric selection, open at login, notification thresholds and daily usage export.
 
 ### Codex and network
+
+- Import rollout files selected by filesystem events during active sessions, with periodic full reconciliation.
 
 - Add an opt-in Copilot quota connector for a locally installed official SDK and CLI.
 - Render Codex quota buckets and windows from the official response, with plan, reset and refresh information when available.

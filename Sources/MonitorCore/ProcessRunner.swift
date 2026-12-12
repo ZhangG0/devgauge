@@ -14,20 +14,24 @@ public enum ProcessRunner {
     ]
 
     public static func run(_ executable: String, _ arguments: [String], timeout: Double) throws -> Data {
-        try run(executable, arguments, timeout: timeout, cancellation: nil)
+        try run(executable, arguments, timeout: timeout, input: nil, cancellation: nil)
     }
 
-    public static func runCancellable(_ executable: String, _ arguments: [String], timeout: Double) async throws -> Data {
+    public static func runCancellable(_ executable: String, _ arguments: [String], timeout: Double,
+                                      input: Data? = nil) async throws -> Data {
         try await ProcessCancellation.perform { cancellation in
-            try run(executable, arguments, timeout: timeout, cancellation: cancellation)
+            try run(executable, arguments, timeout: timeout, input: input, cancellation: cancellation)
         }
     }
 
     private static func run(_ executable: String, _ arguments: [String], timeout: Double,
-                            cancellation: ProcessCancellation?) throws -> Data {
+                            input: Data?, cancellation: ProcessCancellation?) throws -> Data {
         guard timeout.isFinite, timeout > 0 else { throw CocoaError(.fileReadUnknown) }
         let output = Pipe()
         let process = command(executable, arguments, output: output)
+        let stdin = try input.map(anonymousInput)
+        defer { try? stdin?.close() }
+        if let stdin { process.standardInput = stdin }
         if let cancellation { try cancellation.start(process) }
         else { try process.run() }
         let deadline = ContinuousClock.now + .seconds(timeout)
@@ -47,6 +51,28 @@ public enum ProcessRunner {
         guard ContinuousClock.now < deadline else { throw CollectorError.timedOut }
         guard process.terminationStatus == 0 else { throw CollectorError.processExited }
         return data
+    }
+
+    private static func anonymousInput(_ bytes: Data) throws -> FileHandle {
+        // Send data by an unlinked, owner-only descriptor. Starting or stopping a
+        // worker cannot block the runner on a pipe writer.
+        let template = FileManager.default.temporaryDirectory.appendingPathComponent("macmonitor-input-XXXXXX")
+        var path = template.path.utf8CString
+        let fd = path.withUnsafeMutableBufferPointer { mkstemp($0.baseAddress!) }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            guard path.withUnsafeBufferPointer({ unlink($0.baseAddress!) }) == 0,
+                  fcntl(fd, F_SETFD, FD_CLOEXEC) != -1 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            try file.write(contentsOf: bytes)
+            try file.seek(toOffset: 0)
+            return file
+        } catch {
+            try? file.close()
+            throw error
+        }
     }
 
     fileprivate static func command(_ executable: String, _ arguments: [String], output: Pipe) -> Process {

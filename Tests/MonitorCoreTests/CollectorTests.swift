@@ -5,6 +5,12 @@ import XCTest
 @testable import MonitorCore
 
 final class CollectorTests: XCTestCase {
+    func testCancellableWorkerReadsLargeInputWithoutBlocking() async throws {
+        let input = Data(repeating: 123, count: 128 * 1024)
+        let output = try await ProcessRunner.runCancellable("/bin/cat", [], timeout: 5, input: input)
+        XCTAssertEqual(input, output)
+    }
+
     func testTrafficUses64BitDeltasAndSkipsNewOrResetInterfaces() throws {
         var sampler = TrafficSampler()
         let fourGiB = UInt64(1) << 32

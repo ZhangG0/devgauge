@@ -57,10 +57,9 @@ import MonitorCore
     private var historyExpiry: Task<Void, Never>?
     private let retention: TimeInterval = 7 * 86_400
     private var lastUsageRefresh: ContinuousClock.Instant?
-    private var lastUsageScan: ContinuousClock.Instant?
+    private var lastFullUsageScan: ContinuousClock.Instant?
     private var lastUsageAttempt: ContinuousClock.Instant?
     private var rolloutWatch: RolloutWatch?
-    private var scannedRolloutState: RolloutWatch.Checkpoint?
     private var usageImportTask: Task<UsageSummary, Error>?
     private var usageActive = false
     @Published private(set) var usageUpdated: Date?
@@ -347,9 +346,11 @@ import MonitorCore
         try await Task.detached(priority: .utility) { try LocalStore.clearUsage() }.value
         usage = nil
         usageDay = nil
+        lastFullUsageScan = nil
         lastUsageRefresh = nil
         usageUpdated = Date()
         usageError = false
+        await group.exchange(self)
     }
 
     func setUsageActive(_ active: Bool) {
@@ -357,7 +358,6 @@ import MonitorCore
         usageActive = active
         if !active {
             rolloutWatch = nil
-            scannedRolloutState = nil
             lastUsageAttempt = nil
             usageImportTask?.cancel()
         }
@@ -371,16 +371,17 @@ import MonitorCore
 
         if rolloutWatch?.checkpoint.rootChanged == true {
             rolloutWatch = nil
-            scannedRolloutState = nil
         }
         if rolloutWatch == nil {
             let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
             rolloutWatch = RolloutWatch(codexRoot: root)
         }
-        let checkpoint = rolloutWatch?.checkpoint
-        if !usageError, let checkpoint, checkpoint == scannedRolloutState, usageDay == day,
-           let lastUsageScan, lastUsageScan.duration(to: now) < .seconds(300) {
-            // Confirm freshness for shared snapshots without moving the last actual scan timestamp.
+        let watch = rolloutWatch
+        let checkpoint = watch?.checkpoint
+        let fullDue = lastFullUsageScan.map { $0.duration(to: now) >= .seconds(300) } ?? true
+        let fullScan = fullDue || usageError || usageDay != day || checkpoint?.requiresFullScan != false
+        let changed = checkpoint?.relativePaths ?? []
+        if !fullScan, changed.isEmpty {
             lastUsageRefresh = now
             return
         }
@@ -389,8 +390,17 @@ import MonitorCore
         usageBusy = true
         lastUsageAttempt = now
         let job = Task {
-            let data = try await ProcessRunner.runCancellable(binary, ["--import-usage"], timeout: 240)
-            return try JSONDecoder().decode(UsageSummary.self, from: data)
+            if fullScan {
+                let data = try await ProcessRunner.runCancellable(binary, ["--import-usage"], timeout: 240)
+                return try JSONDecoder().decode(UsageSummary.self, from: data)
+            }
+            let input = try JSONEncoder().encode(changed)
+            let data = try await ProcessRunner.runCancellable(binary, ["--import-usage-delta"], timeout: 240, input: input)
+            let result = try JSONDecoder().decode(RolloutDeltaRefresh.self, from: data)
+            guard !result.outcome.requiresFullScan, let summary = result.summary else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            return summary
         }
         usageImportTask = job
         defer {
@@ -403,9 +413,13 @@ import MonitorCore
             usage = result
             let completed = result.refreshedAt ?? Date()
             usageDay = Ledger.day(completed)
-            // A partial scan will be retried, even when the event stream is quiet.
-            scannedRolloutState = (result.unreadableRollouts ?? 0) == 0 ? checkpoint : nil
-            lastUsageScan = .now
+            if (result.unreadableRollouts ?? 0) == 0 {
+                if let checkpoint { watch?.acknowledge(checkpoint, fullScan: fullScan) }
+                if fullScan { lastFullUsageScan = now }
+            } else {
+                // A partial result triggers a full retry, even on a quiet stream.
+                lastFullUsageScan = nil
+            }
             lastUsageRefresh = .now
             usageUpdated = completed
             usageError = false
@@ -690,6 +704,25 @@ struct Panel: View {
             do {
                 let summary = try LocalStore.refreshUsage()
                 try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(summary))
+            } catch {
+                exit(EXIT_FAILURE)
+            }
+            return
+        }
+        if CommandLine.arguments.dropFirst().elementsEqual(["--import-usage-delta"]) {
+            do {
+                // At most 512 paths, each at most 1023 UTF-8 bytes on macOS.
+                let maximumInputBytes = 2 * 1024 * 1024
+                var input = Data()
+                while let chunk = try FileHandle.standardInput.read(upToCount: 32 * 1024), !chunk.isEmpty {
+                    guard input.count + chunk.count <= maximumInputBytes else {
+                        throw CocoaError(.fileReadTooLarge)
+                    }
+                    input.append(chunk)
+                }
+                let paths = try JSONDecoder().decode([String].self, from: input)
+                let result = try LocalStore.refreshUsage(changedRollouts: paths)
+                try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(result))
             } catch {
                 exit(EXIT_FAILURE)
             }

@@ -21,7 +21,8 @@ final class ReceiptDatabase {
     private var db: OpaquePointer { handle! }
     private var lookupStatement: OpaquePointer?
 
-    init(url: URL, create: Bool = false) throws {
+    init(url: URL, create: Bool = false, readOnlySnapshot: Bool = false) throws {
+        guard !create || !readOnlySnapshot else { throw ReceiptDatabaseError.damaged }
         if create {
             let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -38,7 +39,8 @@ final class ReceiptDatabase {
         let canonicalURL = URL(fileURLWithPath: String(cString: parent), isDirectory: true)
             .appendingPathComponent(url.lastPathComponent)
         var handle: OpaquePointer?
-        let code = sqlite3_open_v2(canonicalURL.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil)
+        let access = readOnlySnapshot ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE
+        let code = sqlite3_open_v2(canonicalURL.path, &handle, access | SQLITE_OPEN_NOFOLLOW, nil)
         guard code == SQLITE_OK, let handle else {
             if let handle { sqlite3_close(handle) }
             throw Self.error(code)
@@ -46,7 +48,10 @@ final class ReceiptDatabase {
         self.handle = handle
         sqlite3_busy_timeout(handle, 2_000)
         do {
-            try validate(create: create)
+            if readOnlySnapshot {
+                try exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN DEFERRED")
+            }
+            try validate(create: create, readOnlySnapshot: readOnlySnapshot)
         } catch {
             sqlite3_close(handle)
             self.handle = nil
@@ -54,7 +59,7 @@ final class ReceiptDatabase {
         }
     }
 
-    private func validate(create: Bool) throws {
+    private func validate(create: Bool, readOnlySnapshot: Bool) throws {
         if create {
             try exec("""
                 CREATE TABLE usage_state(
@@ -87,16 +92,22 @@ final class ReceiptDatabase {
                 END;
                 PRAGMA user_version=1;
                 """)
+            try installReceiptExportIndex()
         }
         let version = try withStatement("PRAGMA user_version") { statement in
-            guard sqlite3_step(statement) == SQLITE_ROW else { throw ReceiptDatabaseError.damaged }
+            let code = sqlite3_step(statement)
+            guard code == SQLITE_ROW else {
+                throw code == SQLITE_DONE ? ReceiptDatabaseError.damaged : Self.error(code)
+            }
             return sqlite3_column_int(statement, 0)
         }
         guard version == Self.schemaVersion else {
             if version == 0 { throw ReceiptDatabaseError.damaged }
             throw ReceiptDatabaseError.unsupportedSchema
         }
-        try exec("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")
+        if !readOnlySnapshot {
+            try exec("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")
+        }
         // Validate the projection even when a refresh has no receipts to look up.
         try withStatement("SELECT digest, utc_day, input, output, cached, reasoning FROM native_receipts LIMIT 0") { statement in
             try finish(statement)
@@ -250,6 +261,145 @@ final class ReceiptDatabase {
                 sqlite3_clear_bindings(statement)
             }
         }
+    }
+
+    struct ExportRows {
+        var receipts: [String: [UsageReceiptExport.Receipt]] = [:]
+        var limitedDays: Set<String> = []
+        var scanLimited = false
+    }
+
+    private final class ExportScanBudget {
+        var remaining: Int
+        init(_ remaining: Int) { self.remaining = remaining }
+    }
+
+    private static let receiptExportIndex = "native_receipts_credited_day_key"
+
+    /// An additive index supported by both indexed and original schema v1 databases.
+    func installReceiptExportIndex() throws {
+        try exec("""
+            CREATE INDEX IF NOT EXISTS \(Self.receiptExportIndex)
+            ON native_receipts(utc_day, request_key)
+            WHERE input IS NOT NULL
+            """)
+    }
+
+    private func hasReceiptExportIndex() throws -> Bool {
+        try withStatement("""
+            SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='native_receipts' AND name=?
+            """) { statement in
+            try bind(Self.receiptExportIndex, at: 1, to: statement)
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW: return true
+            case SQLITE_DONE: return false
+            case let code: throw Self.error(code)
+            }
+        }
+    }
+
+    static var indexedReceiptExportQuery: String {
+        """
+        SELECT utc_day, request_key, input, output, cached, reasoning
+        FROM native_receipts INDEXED BY \(receiptExportIndex)
+        WHERE utc_day = ? AND input IS NOT NULL
+        ORDER BY request_key
+        LIMIT ?
+        """
+    }
+
+    func readExportRows(days: [String], maximumPerDay: Int, scanIntervals: Int = 4_096) throws -> ExportRows {
+        guard sqlite3_db_readonly(db, "main") == 1, let first = days.first, let last = days.last,
+              days.count <= 31, (1...4_096).contains(maximumPerDay), scanIntervals > 0 else {
+            throw ReceiptDatabaseError.damaged
+        }
+        let indexed = try hasReceiptExportIndex()
+        let budget = ExportScanBudget(scanIntervals)
+        sqlite3_progress_handler(db, 4_096, { pointer in
+            guard let pointer else { return 1 }
+            let budget = Unmanaged<ExportScanBudget>.fromOpaque(pointer).takeUnretainedValue()
+            budget.remaining -= 1
+            return budget.remaining <= 0 ? 1 : 0
+        }, Unmanaged.passUnretained(budget).toOpaque())
+        defer {
+            sqlite3_progress_handler(db, 0, nil, nil)
+            withExtendedLifetime(budget) {}
+        }
+
+        var result = ExportRows()
+        if indexed {
+            // One ordered seek per day, plus a single row to detect a truncated slice.
+            try withStatement(Self.indexedReceiptExportQuery) { statement in
+                for day in days {
+                    try bind(day, at: 1, to: statement)
+                    try bind(Int64(maximumPerDay + 1), at: 2, to: statement)
+                    try collectExportRows(statement, days: [day], maximumPerDay: maximumPerDay, into: &result)
+                    if result.scanLimited { break }
+                    sqlite3_reset(statement)
+                    sqlite3_clear_bindings(statement)
+                }
+            }
+        } else {
+            // Before the next writer refresh, an original v1 database is still readable.
+            try withStatement("""
+                SELECT utc_day, request_key, input, output, cached, reasoning
+                FROM native_receipts
+                WHERE utc_day >= ? AND utc_day <= ? AND input IS NOT NULL
+                ORDER BY request_key
+                """) { statement in
+                try bind(first, at: 1, to: statement)
+                try bind(last, at: 2, to: statement)
+                try collectExportRows(statement, days: Set(days), maximumPerDay: maximumPerDay, into: &result)
+            }
+        }
+        return result
+    }
+
+    private func collectExportRows(_ statement: OpaquePointer, days: Set<String>, maximumPerDay: Int,
+                                   into result: inout ExportRows) throws {
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_DONE:
+                return
+            case SQLITE_INTERRUPT:
+                result.scanLimited = true
+                return
+            case SQLITE_ROW:
+                guard let day = exportText(statement, column: 0, count: 10), days.contains(day) else {
+                    throw ReceiptDatabaseError.damaged
+                }
+                if (result.receipts[day]?.count ?? 0) >= maximumPerDay {
+                    result.limitedDays.insert(day)
+                    continue
+                }
+                guard let key = exportText(statement, column: 1, count: 44),
+                      let id = Data(base64Encoded: key), id.count == 32, id.base64EncodedString() == key,
+                      (2...5).allSatisfy({ sqlite3_column_type(statement, $0) == SQLITE_INTEGER }) else {
+                    throw ReceiptDatabaseError.damaged
+                }
+                let input = sqlite3_column_int64(statement, 2)
+                let output = sqlite3_column_int64(statement, 3)
+                let cached = sqlite3_column_int64(statement, 4)
+                let reasoning = sqlite3_column_int64(statement, 5)
+                guard (0...1_000_000_000_000).contains(input), (0...1_000_000_000_000).contains(output),
+                      (0...input).contains(cached), (0...output).contains(reasoning) else {
+                    throw ReceiptDatabaseError.damaged
+                }
+                result.receipts[day, default: []].append(.init(
+                    id: id, utcDay: day,
+                    amounts: .init(input: input, output: output, cached: cached, reasoning: reasoning)
+                ))
+            case let code:
+                throw Self.error(code)
+            }
+        }
+    }
+
+    private func exportText(_ statement: OpaquePointer, column: Int32, count: Int) -> String? {
+        guard sqlite3_column_type(statement, column) == SQLITE_TEXT,
+              sqlite3_column_bytes(statement, column) == count,
+              let bytes = sqlite3_column_text(statement, column) else { return nil }
+        return String(bytes: UnsafeBufferPointer(start: bytes, count: count), encoding: .utf8)
     }
 
     func copyContents(to target: ReceiptDatabase) throws {

@@ -6,6 +6,12 @@ import MonitorCore
     @Published private(set) var devices: [DevicePeer] = []
     @Published private(set) var folder: URL?
     @Published private(set) var error = false
+    enum ReceiptSharing { case off, enabled, removalPending, unavailable }
+    @Published private(set) var receiptSharing: ReceiptSharing = .off
+    @Published private(set) var receiptSettingsBusy = false
+    @Published private(set) var receiptSyncError = false
+    @Published private(set) var sharedUsage: SharedUsageTotals?
+    @Published private(set) var receiptFingerprint: String?
     @Published var name: String {
         didSet { UserDefaults.standard.set(name, forKey: "deviceName") }
     }
@@ -35,14 +41,18 @@ import MonitorCore
         name = defaults.string(forKey: "deviceName") ?? ""
         deviceType = defaults.string(forKey: "deviceType") ?? "Mac"
         hidden = Set((defaults.stringArray(forKey: "hiddenDevices") ?? []).compactMap(UUID.init(uuidString:)))
+        loadReceiptSharing()
     }
 
-    func configure(_ url: URL?, model: Model, removeLocalSnapshot: Bool = false) {
+    private func configure(_ url: URL?, model: Model, removeLocalSnapshot: Bool = false) {
         let previousFolder = folder
         stop()
         devices = []
         error = false
         folder = url
+        sharedUsage = nil
+        receiptSyncError = false
+        loadReceiptSharing()
         let defaults = UserDefaults.standard
         defaults.removeObject(forKey: "sharedFolderBookmark")
         if let url {
@@ -77,6 +87,80 @@ import MonitorCore
         start(model)
     }
 
+    private func loadReceiptSharing() {
+        receiptFingerprint = nil
+        guard let folder else { receiptSharing = .off; return }
+        do {
+            let store = try LocalStore.directory()
+            let consent = try SharedUsageSync.load(folder: folder, store: store)
+            receiptSharing = consent.map { $0.removalPending ? .removalPending : .enabled } ?? .off
+            receiptFingerprint = consent?.fingerprint
+        } catch {
+            receiptSharing = .unavailable
+        }
+    }
+
+    func enableReceipts(in selectedFolder: URL, expectedNamespaceID: Data?, model: Model) async {
+        guard folder == selectedFolder, receiptSharing == .off, !receiptSettingsBusy else { return }
+        receiptSettingsBusy = true
+        let preceding = pending
+        let operation = Task {
+            await preceding?.value
+            do {
+                try await Task.detached(priority: .utility) {
+                    let store = try LocalStore.directory()
+                    _ = try SharedUsageSync.enable(folder: selectedFolder, store: store,
+                                                   expectedNamespaceID: expectedNamespaceID)
+                }.value
+                receiptSyncError = false
+            } catch {
+                receiptSyncError = true
+            }
+            loadReceiptSharing()
+        }
+        pending = operation
+        await operation.value
+        receiptSettingsBusy = false
+        if receiptSharing == .enabled { await exchange(model) }
+    }
+
+    @discardableResult
+    func disableReceipts() async -> Bool {
+        guard let folder, !receiptSettingsBusy else { return false }
+        guard receiptSharing != .off else { return true }
+        receiptSettingsBusy = true
+        receiptSharing = .removalPending
+        sharedUsage = nil
+        defer { receiptSettingsBusy = false }
+        let preceding = pending
+        let operation = Task {
+            await preceding?.value
+            do {
+                try await Task.detached(priority: .utility) {
+                    try SharedUsageSync.disable(folder: folder, store: LocalStore.directory())
+                }.value
+                receiptSharing = .off
+                receiptFingerprint = nil
+                receiptSyncError = false
+            } catch {
+                receiptSyncError = true
+            }
+        }
+        pending = operation
+        await operation.value
+        return receiptSharing == .off
+    }
+
+    func stopSharing(model: Model, removeLocalSnapshot: Bool) async {
+        guard let folder, !receiptSettingsBusy else { return }
+        if !(await disableReceipts()) {
+            // Leave the disabled consent available for a cleanup retry if this folder is selected again.
+            let cleanupPending = try? SharedUsageSync.load(folder: folder, store: LocalStore.directory())?.removalPending
+            guard cleanupPending == true else { return }
+        }
+        configure(nil, model: model, removeLocalSnapshot: removeLocalSnapshot)
+    }
+
     func stop() {
         task?.cancel()
         task = nil
@@ -108,13 +192,26 @@ import MonitorCore
         let prepared = model.deviceSnapshot(id: id, name: name, type: deviceType)
         let operation = Task { [weak self] in
             await preceding?.value
-            guard self?.revision == revision else { return }
+            guard let self, self.revision == revision else { return }
             let result = await Task.detached(priority: .utility) {
                 Self.synchronize(prepared, in: folder)
             }.value
-            guard self?.revision == revision else { return }
-            self?.devices = result.rows
-            self?.error = result.failed
+            guard self.revision == revision else { return }
+            self.devices = result.rows
+            self.error = result.failed
+            guard self.receiptSharing == .enabled, !self.receiptSettingsBusy else { return }
+            let usage = await Task.detached(priority: .utility) {
+                Result { try SharedUsageSync.synchronize(folder: folder, store: LocalStore.directory()) }
+            }.value
+            guard self.revision == revision, self.receiptSharing == .enabled else { return }
+            switch usage {
+            case .success(let totals):
+                self.sharedUsage = totals
+                self.receiptSyncError = false
+            case .failure:
+                self.sharedUsage = nil
+                self.receiptSyncError = true
+            }
         }
         pending = operation
         await operation.value
@@ -197,14 +294,23 @@ struct DevicesView: View {
     private enum Confirmation {
         case stop
         case remove(UUID)
+        case enableReceipts(URL, Data?)
+        case disableReceipts
     }
 
     @State private var confirmation: Confirmation?
     @State private var showConfirmation = false
+    @State private var checkingNamespace = false
+    @State private var namespaceCheckFailed = false
 
     private var confirmationTitle: LocalizedStringKey {
-        if case .remove = confirmation { return "Remove the device snapshot?" }
-        return "Stop sharing this Mac?"
+        switch confirmation {
+        case .remove: "Remove the device snapshot?"
+        case .enableReceipts(_, .some): "Join this shared usage group?"
+        case .enableReceipts(_, .none): "Create a shared usage group?"
+        case .disableReceipts: "Stop sharing request receipts?"
+        default: "Stop sharing this Mac?"
+        }
     }
 
     var body: some View {
@@ -213,6 +319,7 @@ struct DevicesView: View {
                 if group.folder != nil {
                     Button("Refresh") { Task { await group.exchange(model) } }
                     Button("Stop Sharing…") { confirm(.stop) }
+                        .disabled(group.receiptSettingsBusy)
                 } else {
                     Button("Choose Shared Folder…") { group.chooseFolder(model: model) }
                 }
@@ -222,17 +329,36 @@ struct DevicesView: View {
                 switch action {
                 case .stop:
                     Button("Stop and Remove My Snapshot", role: .destructive) {
-                        group.configure(nil, model: model, removeLocalSnapshot: true)
+                        Task { await group.stopSharing(model: model, removeLocalSnapshot: true) }
                     }
-                    Button("Stop and Keep My Snapshot") { group.configure(nil, model: model) }
+                    Button("Stop and Keep My Snapshot") {
+                        Task { await group.stopSharing(model: model, removeLocalSnapshot: false) }
+                    }
                 case .remove(let device):
                     Button("Remove Snapshot", role: .destructive) {
                         Task { await group.remove(device) }
                     }
+                case .enableReceipts(let folder, let namespace):
+                    Button(LocalizedStringKey(namespace == nil ? "Create Group and Share" : "Join Group and Share")) {
+                        Task { await group.enableReceipts(in: folder, expectedNamespaceID: namespace, model: model) }
+                    }
+                case .disableReceipts:
+                    Button("Stop and Remove My Receipts", role: .destructive) {
+                        Task { await group.disableReceipts() }
+                    }
                 }
             } message: { action in
-                if case .remove = action {
+                switch action {
+                case .remove:
                     Text("This removes the device’s snapshot from the shared folder. If the device is still sharing, it can publish a new snapshot.")
+                case .stop, .disableReceipts:
+                    Text("This Mac stops publishing request receipts and attempts to remove its files. If the folder is unavailable, reopen the same folder to retry removal. Your sync provider may keep earlier file versions.")
+                case .enableReceipts(_, let namespace):
+                    if let namespace {
+                        let fingerprint = namespace.prefix(8).map { String(format: "%02x", $0) }.joined()
+                        Text("Group fingerprint: \(fingerprint). Match it on your Macs before joining.")
+                    }
+                    Text("People with folder access can read separate request records for up to 30 UTC days. Each contains a group-specific request ID, UTC date and input, cached, output and reasoning token counts. Account details, file paths and conversation contents stay on this Mac.")
                 }
             }
             if group.error {
@@ -243,6 +369,8 @@ struct DevicesView: View {
                 Text("Use the same private iCloud Drive folder on each Mac. Sharing is off.")
                     .foregroundStyle(.secondary)
             } else {
+                sharedUsageControls
+                Divider()
                 TimelineView(.periodic(from: .now, by: 30)) { timeline in
                     let visible = group.devices.filter { !group.hidden.contains($0.id) }
                     if visible.isEmpty {
@@ -255,6 +383,78 @@ struct DevicesView: View {
                 }
                 Text("Usage is shown per Mac. A copied Codex session may appear on more than one device.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var sharedUsageControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Deduplicated Token Usage").font(.headline)
+                Spacer()
+                switch group.receiptSharing {
+                case .off:
+                    Button("Set Up…") { inspectNamespace() }
+                        .disabled(checkingNamespace || group.receiptSettingsBusy)
+                case .enabled:
+                    Button("Stop Sharing Receipts…") { confirm(.disableReceipts) }
+                        .disabled(group.receiptSettingsBusy)
+                case .removalPending, .unavailable:
+                    Button("Retry Receipt Removal") { Task { await group.disableReceipts() } }
+                        .disabled(group.receiptSettingsBusy)
+                }
+            }
+            if group.receiptSharing == .enabled, let fingerprint = group.receiptFingerprint {
+                Text("Group fingerprint: \(fingerprint)").font(.caption.monospaced()).textSelection(.enabled)
+            }
+            if group.receiptSettingsBusy || checkingNamespace {
+                ProgressView().controlSize(.small)
+            }
+            if namespaceCheckFailed {
+                Text("Could not verify the receipt group in this folder. Check that it has finished syncing.")
+                    .foregroundStyle(.secondary)
+            }
+            if group.receiptSharing == .unavailable {
+                Text("Could not read this Mac’s receipt sharing settings.")
+                    .foregroundStyle(.secondary)
+            } else if group.receiptSharing == .removalPending {
+                Text("Receipt publishing is paused. The app could not confirm removal from the shared folder.")
+                    .foregroundStyle(.secondary)
+            } else if group.receiptSyncError {
+                Text("Could not sync verified request receipts. Check the folder, group fingerprint and sync status.")
+                    .foregroundStyle(.secondary)
+            } else if let usage = group.sharedUsage {
+                Text("Verified subtotal · Today \(token(usage.today)) · 7 days \(token(usage.week)) · 30 days \(token(usage.month))")
+                    .monospacedDigit()
+                Text(LocalizedStringKey(usage.hasIncompleteCoverage
+                     ? "Some history or devices have incomplete receipt coverage. UTC days."
+                     : "Includes verified receipts from participating Macs. UTC days."))
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("Verified \(usage.refreshedAt, style: .relative) ago")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text(LocalizedStringKey(group.receiptSharing == .enabled
+                     ? "Waiting for verified receipts…"
+                     : "Enable on each Mac to count copied Codex requests once."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func inspectNamespace() {
+        guard let folder = group.folder else { return }
+        checkingNamespace = true
+        namespaceCheckFailed = false
+        Task {
+            defer { checkingNamespace = false }
+            do {
+                let namespace = try await Task.detached(priority: .utility) {
+                    try SharedUsageDirectory.discoverNamespaceID(inSelectedFolder: folder)
+                }.value
+                guard group.folder == folder else { return }
+                confirm(.enableReceipts(folder, namespace))
+            } catch {
+                namespaceCheckFailed = true
             }
         }
     }
