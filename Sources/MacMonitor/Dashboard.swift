@@ -88,15 +88,35 @@ struct SystemReadings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            LabeledContent("CPU", value: ratio(model.hardware?.cpu_active_ratio))
-            LabeledContent("GPU", value: ratio(model.hardware?.gpu_active_ratio))
+            LabeledContent("CPU", value: Self.ratio(model.hardware?.cpu_active_ratio))
+            LabeledContent("GPU", value: Self.ratio(model.hardware?.gpu_active_ratio))
             let memory = model.hardware?.memory
-            LabeledContent("Memory", value: memoryValue(used: memory?.ram_usage, total: memory?.ram_total))
+            LabeledContent("Memory", value: Self.memoryValue(used: memory?.ram_usage, total: memory?.ram_total))
             LabeledContent("Disk", value: model.disk)
             if let temperature = model.hardware?.temp?.cpu_temp_avg {
                 LabeledContent("CPU temperature", value: temperature.formatted(.number.precision(.fractionLength(1))) + " °C")
             }
-            if let pressure = memory?.pressure_level, pressure >= 2 {
+            HardwareNotices(model: model)
+        }
+    }
+
+    static func ratio(_ value: Double?) -> String {
+        value?.formatted(.percent.precision(.fractionLength(0))) ?? "—"
+    }
+    static func memoryValue(used: Double?, total: Double?) -> String {
+        guard let used, let total else { return "—" }
+        let a = (used / 1_073_741_824).formatted(.number.precision(.fractionLength(1)))
+        let b = (total / 1_073_741_824).formatted(.number.precision(.fractionLength(1)))
+        return "\(a) / \(b) GiB"
+    }
+}
+
+struct HardwareNotices: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        Group {
+            if let pressure = model.hardware?.memory?.pressure_level, pressure >= 2 {
                 Label("Elevated memory pressure", systemImage: "exclamationmark.circle")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -107,16 +127,6 @@ struct SystemReadings: View {
             }
         }
     }
-
-    private func ratio(_ value: Double?) -> String {
-        value?.formatted(.percent.precision(.fractionLength(0))) ?? "—"
-    }
-    private func memoryValue(used: Double?, total: Double?) -> String {
-        guard let used, let total else { return "—" }
-        let a = (used / 1_073_741_824).formatted(.number.precision(.fractionLength(1)))
-        let b = (total / 1_073_741_824).formatted(.number.precision(.fractionLength(1)))
-        return "\(a) / \(b) GiB"
-    }
 }
 
 struct TrafficReadings: View {
@@ -124,11 +134,11 @@ struct TrafficReadings: View {
 
     var body: some View {
         LabeledContent("Live traffic", value: model.traffic.map {
-            "↓ \(rate($0.downloadBytesPerSecond))   ↑ \(rate($0.uploadBytesPerSecond))"
+            "↓ \(Self.rate($0.downloadBytesPerSecond))   ↑ \(Self.rate($0.uploadBytesPerSecond))"
         } ?? "—")
     }
 
-    private func rate(_ bytes: Double) -> String {
+    static func rate(_ bytes: Double) -> String {
         if bytes >= 1_048_576 { return "\((bytes / 1_048_576).formatted(.number.precision(.fractionLength(1)))) MiB/s" }
         return "\((bytes / 1024).formatted(.number.precision(.fractionLength(0)))) KiB/s"
     }

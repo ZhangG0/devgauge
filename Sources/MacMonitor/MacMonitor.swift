@@ -433,38 +433,146 @@ import MonitorCore
 }
 
 struct Panel: View {
+    static let width: CGFloat = 356
+
     @ObservedObject var model: Model
     var dashboard: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack {
-                Text("Mac Monitor").font(.headline)
-                Spacer()
-                Button(action: dashboard) { Label("Dashboard", systemImage: "rectangle.split.2x1") }
-                Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Quit Mac Monitor")
-                    .help("Quit Mac Monitor")
+        VStack(alignment: .leading, spacing: 13) {
+            header
+            system
+            traffic
+            codex
+        }
+        .padding(16)
+        .frame(width: Self.width)
+    }
+
+    private var header: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "waveform.path.ecg")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 30, height: 30)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
+            Text("Mac Monitor").font(.headline)
+            Spacer(minLength: 6)
+            Button(action: dashboard) {
+                Label("Dashboard", systemImage: "rectangle.split.2x1")
             }
-            Divider()
-            SystemReadings(model: model)
-            Divider()
-            TrafficReadings(model: model)
-            Divider()
-            LabeledContent("Codex Token today · UTC", value: model.usage?.today.total.formatted() ?? "—")
+            .controlSize(.small)
+            Button { NSApp.terminate(nil) } label: {
+                Image(systemName: "power").frame(width: 22, height: 22)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Quit Mac Monitor")
+            .help("Quit Mac Monitor")
+        }
+    }
+
+    private var system: some View {
+        let hardware = model.hardware
+        let memory = hardware?.memory
+        let memoryRatio = memory.flatMap { reading -> Double? in
+            guard let used = reading.ram_usage, let total = reading.ram_total, total > 0 else { return nil }
+            return used / total
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+                GridRow {
+                    metric("CPU", icon: "cpu", value: SystemReadings.ratio(hardware?.cpu_active_ratio),
+                           level: hardware?.cpu_active_ratio)
+                    metric("GPU", icon: "square.stack.3d.up", value: SystemReadings.ratio(hardware?.gpu_active_ratio),
+                           level: hardware?.gpu_active_ratio)
+                }
+                GridRow {
+                    metric("Memory", icon: "memorychip", value: SystemReadings.memoryValue(used: memory?.ram_usage, total: memory?.ram_total),
+                           level: memoryRatio)
+                    metric("Disk", icon: "internaldrive", value: model.disk, level: model.diskFreePercent)
+                }
+            }
+            if let temperature = hardware?.temp?.cpu_temp_avg {
+                LabeledContent("CPU temperature", value: temperature.formatted(.number.precision(.fractionLength(1))) + " °C")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            if model.hardwareError || (memory?.pressure_level ?? 0) >= 2 || !model.thermal.isEmpty {
+                HardwareNotices(model: model)
+            }
+        }
+    }
+
+    private func metric(_ title: LocalizedStringKey, icon: String, value: String, level: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            ProgressView(value: level.map { min(max($0, 0), 1) } ?? 0)
+                .progressViewStyle(.linear)
+                .controlSize(.mini)
+                .accessibilityHidden(true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var traffic: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Live traffic").font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 12) {
+                rate("Download", icon: "arrow.down", bytes: model.traffic?.downloadBytesPerSecond)
+                Divider().frame(height: 22)
+                rate("Upload", icon: "arrow.up", bytes: model.traffic?.uploadBytesPerSecond)
+            }
+        }
+    }
+
+    private func rate(_ title: LocalizedStringKey, icon: String, bytes: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label(title, systemImage: icon)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(bytes.map(TrafficReadings.rate) ?? "—")
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var codex: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Codex Token").font(.subheadline.weight(.semibold))
+                    Text("Today · UTC").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(model.usage?.today.total.formatted() ?? "—")
+                    .font(.system(size: 19, weight: .semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            .accessibilityElement(children: .combine)
             if !model.usageImportEnabled {
                 Text("Local log import paused").font(.caption).foregroundStyle(.secondary)
-            }
-            if model.usageBusy {
+            } else if model.usageBusy {
                 Text("Updating local usage…").font(.caption).foregroundStyle(.secondary)
             } else if model.usageError {
                 Label("Local usage refresh failed", systemImage: "exclamationmark.circle").font(.caption)
             }
         }
-        .monospacedDigit()
-        .padding(14)
-        .frame(width: 350)
+        .padding(10)
+        .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
     }
 }
 
@@ -670,7 +778,7 @@ struct Panel: View {
             let host = NSHostingController(rootView: ViewThatFits(in: .vertical) {
                 Panel(model: model, dashboard: dashboard)
                 ScrollView { Panel(model: model, dashboard: dashboard) }.frame(height: limit)
-            }.frame(width: 350).frame(maxHeight: limit))
+            }.frame(width: Panel.width).frame(maxHeight: limit))
             host.sizingOptions = [.preferredContentSize]
             panel.contentViewController = host
             panel.contentSize = host.view.fittingSize
