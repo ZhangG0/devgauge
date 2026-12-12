@@ -21,6 +21,6 @@
 
 - Pause local log imports, export numerical UTC totals, or confirm clearing the active ledger and its mirror in Settings.
 - Skip quiet rollout scans with FSEvents while retaining periodic reconciliation. Bound child process lifetime and reduce copying unrelated records while scanning.
-- Preserve historical UTC usage in the ledger while recording local-day totals for eligible new imports. Use revisioned recovery copies and avoid rewriting equivalent ledgers.
+- Preserve historical UTC usage when migrating to mirrored SQLite databases. Count direct Codex request records on eligible new threads and expose reconciliation warnings. Keep the original JSON pair for rollback.
 - Show daily averages, period comparisons, recorded turn metrics and a yearly heatmap in AI Usage.
 - Add macOS CI for Swift tests and the signed Release app build. Live service and hardware acceptance remains a separate local check.

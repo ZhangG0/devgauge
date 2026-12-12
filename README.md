@@ -53,15 +53,15 @@ Usage stays grouped by device. A copied rollout can still appear on both source 
 
 ## Local usage and recovery
 
-The importer reads available records in the local Codex sessions and archive folders. On macOS, a file-system event watcher skips quiet scans while a window or sharing is active. It rescans on changes, after the watcher restarts, at UTC midnight, and periodically as a fallback. It keeps daily counts and hashed import checkpoints. Input includes cached input and output includes reasoning, so total tokens equal input plus output. Cache hit rate is cached input divided by input. Observed completed and failed turns are the basis for the success rate.
+The importer reads available records in the local Codex sessions and archive folders. On macOS, a file-system event watcher skips quiet scans while a window or sharing is active. It rescans on changes, after the watcher restarts, at UTC midnight, and periodically as a fallback. It keeps daily counts and hashed import checkpoints. Eligible new Codex threads use independently identifiable request records when present. Existing imported totals retain their original accounting. Input includes cached input and output includes reasoning, so total tokens equal input plus output. Cache hit rate is cached input divided by input. Observed completed and failed turns are the basis for the success rate.
 
 UTC analysis includes all imported history. The local-day view groups eligible new imports by the time zone recorded when that tracking began. Existing UTC-only aggregates lack per-event timestamps, so they remain available through UTC. The usage view also exposes refresh or import timing and data-quality warnings when available.
 
-The ledger and its mirror live in `~/Library/Application Support/MacMonitor/` and keep usage history without a time-based expiry. If `usage.json` is missing or corrupt, the app can recover a valid copy from `usage-backup.json`. If both copies are unreadable, the app reports the failure and leaves the files for recovery. Keep separate backups if the original logs are no longer available. Benchmark history is retained for seven days. [Security and privacy details](SECURITY.md)
+The active ledger and its mirror live in `~/Library/Application Support/MacMonitor/` as `usage.sqlite` and `usage-backup.sqlite`. Numeric usage stays in the ledger without a time-based expiry. Migration preserves existing daily totals and keeps the original JSON pair for rollback. A refresh uses the newest complete SQLite copy. If both copies are unavailable, the app reports the loss and keeps the older JSON files for recovery. Benchmark history is retained for seven days. [Security and privacy details](SECURITY.md)
 
 **Settings → Export Daily Usage** saves daily UTC counts without source paths, checkpoints, or device data. **Settings → Clear Usage** resets the active ledger and recovery mirror and pauses local import. When you resume import, any still-available Codex rollouts can be imported again.
 
-If you roll back, restore the older app and its matching pre-upgrade ledger files together. Save the current ledger separately first.
+For rollback, save both SQLite copies and `usage.sqlite-established` separately before restoring the older app and its matching pre-upgrade JSON files. Keep the SQLite set to recover any usage recorded after the upgrade.
 
 ## FAQ and troubleshooting
 

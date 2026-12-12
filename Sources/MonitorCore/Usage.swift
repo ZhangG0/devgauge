@@ -51,6 +51,45 @@ private struct ReportedTokens: Decodable {
     }
 }
 
+private struct NativeTokenReceipt: Decodable {
+    let owner: String
+    let response: String
+    let counters: ReportedTokens
+
+    private enum CodingKeys: String, CodingKey {
+        case owner = "thread_id"
+        case response = "response_id"
+        case counters = "usage"
+    }
+
+    var keyIsValid: Bool {
+        UUID(uuidString: owner) != nil && (1...512).contains(response.utf8.count)
+            && response.utf8.allSatisfy { $0 >= 33 && $0 <= 126 }
+    }
+}
+
+public struct NativeUsageIssues: Codable, Equatable, Sendable {
+    public fileprivate(set) var ambiguousTransitions = 0
+    public fileprivate(set) var responseConflicts = 0
+    public fileprivate(set) var unpairedLegacySamples = 0
+    public fileprivate(set) var capacityLimited = 0
+    public fileprivate(set) var malformedReceipts = 0
+
+    fileprivate mutating func add(_ incoming: Self) {
+        let maximum = 1_000_000_000_000
+        ambiguousTransitions = min(maximum, ambiguousTransitions + incoming.ambiguousTransitions)
+        responseConflicts = min(maximum, responseConflicts + incoming.responseConflicts)
+        unpairedLegacySamples = min(maximum, unpairedLegacySamples + incoming.unpairedLegacySamples)
+        capacityLimited = min(maximum, capacityLimited + incoming.capacityLimited)
+        malformedReceipts = min(maximum, malformedReceipts + incoming.malformedReceipts)
+    }
+
+    fileprivate var isValid: Bool {
+        [ambiguousTransitions, responseConflicts, unpairedLegacySamples, capacityLimited, malformedReceipts]
+            .allSatisfy { (0...1_000_000_000_000).contains($0) }
+    }
+}
+
 private struct RolloutRecord: Decodable {
     enum EventKind: String {
         case tokenCount = "token_count"
@@ -82,6 +121,8 @@ private struct RolloutRecord: Decodable {
     }
 
     var kind: EventKind?
+    var isNative = false
+    var nativeReceipt: NativeTokenReceipt?
     var timestamp: String?
     var sessionID: String?
     var sessionCreatedAt: String?
@@ -97,6 +138,12 @@ private struct RolloutRecord: Decodable {
     init(from decoder: Decoder) throws {
         let record = try decoder.container(keyedBy: RecordKeys.self)
         let type = try record.decode(String.self, forKey: .type)
+        if type == "token_usage_record" {
+            isNative = true
+            timestamp = try? record.decode(String.self, forKey: .timestamp)
+            nativeReceipt = try? record.decode(NativeTokenReceipt.self, forKey: .payload)
+            return
+        }
         guard type == "session_meta" || type == "event_msg" else { return }
         let payload = try record.nestedContainer(keyedBy: PayloadKeys.self, forKey: .payload)
         if type == "session_meta" {
@@ -172,6 +219,11 @@ public struct Cursor: Equatable, Codable, Sendable {
     var turnHash: Data?
     var lastClosedTurn: Data?
     var lastTokenDate: Date?
+    var lastLegacyCredit: Usage?
+    var lastLegacyCreditDate: Date?
+    var nativeCandidate: Bool?
+    var latestNativeUsage: Usage?
+    var pendingNativeUsage: Usage?
 
     mutating func remember(_ stamp: RolloutFileStamp) {
         var known = fileStamps ?? []
@@ -193,10 +245,37 @@ public struct Ledger: Equatable, Codable, Sendable {
     fileprivate var localDays: [String: Usage]?
     fileprivate var revision: UInt64?
     fileprivate var lastImportedAt: Date?
+    private var nativeStart: Date?
+    // An authoritative owner stays native across later generations, including
+    // vendor downgrade or cumulative reset.
+    private var nativeOwners: [String: Bool]?
+    fileprivate var nativeReceipts: [String: Data]?
+    fileprivate var databaseReceiptCount: Int64?
+    public private(set) var nativeIssues: NativeUsageIssues?
+    private static let nativeReceiptLimit = 65_536
     var forkCount: Int { cursors.values.filter { $0.forked }.count }
     var openTurns: Int { cursors.values.filter { $0.turnOpen && !$0.forked }.count }
     public private(set) var skippedRecords = 0
     public init() {}
+
+    fileprivate mutating func migrate(to target: Int, at now: Date) {
+        normalizeLegacyKeys()
+        if target >= 3, nativeStart == nil { nativeStart = now }
+        version = target
+    }
+
+    fileprivate var validNativeState: Bool {
+        guard version < 3 || (nativeStart?.timeIntervalSince1970.isFinite ?? false) else { return false }
+        if version >= 4 {
+            return nativeReceipts == nil && databaseReceiptCount.map({ $0 >= 0 }) == true && (nativeIssues?.isValid ?? true)
+        }
+        let receiptCount = nativeReceipts?.count ?? 0
+        return receiptCount <= Self.nativeReceiptLimit
+            && (nativeOwners?.count ?? 0) <= receiptCount
+            && (nativeReceipts?.values.allSatisfy { $0.count == 32 } ?? true)
+            && (nativeIssues?.isValid ?? true)
+    }
+
     public static func day(_ date: Date, in timeZone: TimeZone = .gmt) -> String {
         date.formatted(Date.ISO8601FormatStyle(timeZone: timeZone).year().month().day().dateSeparator(.dash))
     }
@@ -277,33 +356,122 @@ public struct Ledger: Equatable, Codable, Sendable {
             result.add(item.value)
         }
     }
+    private static func parseDate(_ raw: String) -> Date? {
+        (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw))
+            ?? (try? Date.ISO8601FormatStyle().parse(raw))
+    }
+
+    private struct NativeImport {
+        let owner: Data
+        let dateRange: ClosedRange<Date>
+        let known: [String: Data]
+        let batch: NativeReceiptBatch?
+        var authoritative: Bool
+        var added: [String: NativeReceiptRow] = [:]
+        var issues = NativeUsageIssues()
+
+        mutating func apply(_ record: RolloutRecord, cursor: inout Cursor) throws -> (Date, Usage)? {
+            guard let receipt = record.nativeReceipt, receipt.keyIsValid,
+                  let raw = record.timestamp, let date = Ledger.parseDate(raw) else {
+                issues.malformedReceipts += 1
+                return nil
+            }
+            guard Ledger.anonymousID(receipt.owner) == owner else { return nil }
+            guard dateRange.contains(date) else {
+                issues.malformedReceipts += 1
+                return nil
+            }
+
+            let usage = receipt.counters.usage
+            let key = Ledger.anonymousID(owner.base64EncodedString() + "\u{0}" + receipt.response).base64EncodedString()
+            let digest = Ledger.anonymousID("\(usage.input)/\(usage.output)/\(usage.cached)/\(usage.reasoning)")
+            let wasAuthoritative = authoritative
+            if let previous = try added[key]?.digest ?? known[key] ?? batch?.digest(for: key) {
+                authoritative = true
+                if previous == digest {
+                    cursor.latestNativeUsage = usage
+                } else {
+                    issues.responseConflicts += 1
+                }
+                return nil
+            }
+            guard batch != nil || known.count + added.count < Ledger.nativeReceiptLimit else {
+                issues.capacityLimited += 1
+                return nil
+            }
+            authoritative = true
+            cursor.latestNativeUsage = usage
+            cursor.pendingNativeUsage = cursor.pendingNativeUsage ?? Usage()
+            cursor.pendingNativeUsage?.add(usage)
+
+            // The supported writer persists the receipt before its cumulative event.
+            // A potentially overlapping legacy credit at the first receipt stays booked
+            // once. Its receipt identity is still retained so a retry cannot add it.
+            let overlaps = !wasAuthoritative && (cursor.lastLegacyCreditDate.map {
+                date <= $0 || cursor.lastLegacyCredit == usage
+            } ?? false)
+            added[key] = NativeReceiptRow(digest: digest, utcDay: Ledger.day(date), credited: overlaps ? nil : usage)
+            if overlaps {
+                issues.ambiguousTransitions += 1
+                return nil
+            }
+            return (date, usage)
+        }
+
+        mutating func observeLegacy(_ counters: RolloutRecord.Counters, at date: Date, cursor: inout Cursor) {
+            let previous = cursor.cumulative ?? Usage()
+            let current = counters.total.usage
+            guard current != previous else { return }
+            guard cursor.lastTokenDate.map({ date >= $0 }) ?? true else {
+                issues.unpairedLegacySamples += 1
+                return
+            }
+            cursor.cumulative = current
+            cursor.lastTokenDate = date
+            let last = counters.last.usage
+            let delta = current.delta(from: previous)
+            let paired = delta.map { $0 == cursor.pendingNativeUsage } ?? false
+            let latestMatches = last.total > 0 && last == cursor.latestNativeUsage
+            cursor.pendingNativeUsage = nil
+            cursor.latestNativeUsage = nil
+            if !paired && !latestMatches { issues.unpairedLegacySamples += 1 }
+        }
+    }
+
     // Called only with a complete newline-delimited record.
     mutating func apply(_ line: Data, cursor: inout Cursor) {
         guard !cursor.forked, !line.withUnsafeBytes(Self.knownUnrelated) else { return }
-        applyRelevant(line, cursor: &cursor)
+        var native: NativeImport?
+        try? applyRelevant(line, cursor: &cursor, native: &native)
     }
 
-    private mutating func applyRelevant(_ line: Data, cursor: inout Cursor) {
+    private mutating func applyRelevant(_ line: Data, cursor: inout Cursor, native: inout NativeImport?) throws {
         guard let record = try? JSONDecoder().decode(RolloutRecord.self, from: line) else {
             skippedRecords += 1
             return
         }
         if record.isMetadata {
-            cursor.forked = record.isFork
+            if native == nil || cursor.offset == 0 { cursor.forked = record.isFork }
             return
         }
-        guard let kind = record.kind, let raw = record.timestamp else { return }
-        guard let date = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw))
-            ?? (try? Date.ISO8601FormatStyle().parse(raw)) else {
+        if record.isNative {
+            if let (date, usage) = try native?.apply(record, cursor: &cursor) { add(usage, at: date) }
+            return
+        }
+        guard !cursor.forked, let kind = record.kind, let raw = record.timestamp else { return }
+        guard let date = Self.parseDate(raw) else {
             skippedRecords += 1
             return
         }
-        let key = Self.day(date)
         let turn = record.turnID.map(Self.anonymousID)
         var usage = Usage()
         switch kind {
         case .tokenCount:
             guard let counters = record.counters else { return }
+            if native?.authoritative == true {
+                native?.observeLegacy(counters, at: date, cursor: &cursor)
+                return
+            }
             let current = counters.total.usage
             let previous = cursor.cumulative ?? Usage()
             if current == previous { return }
@@ -321,6 +489,10 @@ public struct Ledger: Equatable, Codable, Sendable {
                 return
             }
             usage = increment
+            if native != nil {
+                cursor.lastLegacyCredit = increment
+                cursor.lastLegacyCreditDate = date
+            }
         case .taskStarted:
             if let turn, turn == cursor.lastClosedTurn || (cursor.turnOpen && turn == cursor.turnHash) { return }
             if cursor.turnOpen { usage.unknown = 1 }
@@ -348,8 +520,12 @@ public struct Ledger: Equatable, Codable, Sendable {
             }
             cursor.terminalError = nil
         }
+        add(usage, at: date)
+    }
+
+    private mutating func add(_ usage: Usage, at date: Date) {
         guard usage != Usage() else { return }
-        days[key, default: Usage()].add(usage)
+        days[Self.day(date), default: Usage()].add(usage)
         if let zone = localTimeZoneID.flatMap(TimeZone.init(identifier:)) {
             localDays?[Self.day(date, in: zone), default: Usage()].add(usage)
         }
@@ -375,7 +551,23 @@ public struct Ledger: Equatable, Codable, Sendable {
         return Data(SHA256.hash(data: sample))
     }
 
-    private func rolloutIdentity(_ handle: FileHandle) throws -> (session: Data, rollout: Data)? {
+    private struct RolloutIdentity {
+        let session: Data
+        let rollout: Data
+        let threadCreatedAt: Date?
+        let createdAt: Date?
+    }
+
+    private static func threadCreationTime(_ id: String) -> Date? {
+        // Official Codex ThreadId::new uses UUIDv7. Revert changes the rollout
+        // generation timestamp but preserves this owner ID and its creation time.
+        guard let bytes = UUID(uuidString: id)?.uuid, bytes.6 >> 4 == 7, bytes.8 >> 6 == 2 else { return nil }
+        let millis = [bytes.0, bytes.1, bytes.2, bytes.3, bytes.4, bytes.5]
+            .reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        return Date(timeIntervalSince1970: Double(millis) / 1000)
+    }
+
+    private func rolloutIdentity(_ handle: FileHandle) throws -> RolloutIdentity? {
         try handle.seek(toOffset: 0)
         var bytes = Data()
         while bytes.count < 1_048_576 {
@@ -388,7 +580,8 @@ public struct Ledger: Equatable, Codable, Sendable {
                 // Codex thread revert preserves the thread ID and creates a new rollout generation.
                 // The creation timestamp in canonical metadata survives moves and renamed copies.
                 let rollout = meta.sessionCreatedAt.map { Self.anonymousID(id + "\u{0}" + $0) } ?? session
-                return (session, rollout)
+                return RolloutIdentity(session: session, rollout: rollout, threadCreatedAt: Self.threadCreationTime(id),
+                                       createdAt: meta.sessionCreatedAt.flatMap(Self.parseDate))
             }
             bytes.append(chunk)
         }
@@ -396,6 +589,10 @@ public struct Ledger: Equatable, Codable, Sendable {
     }
 
     public mutating func ingest(_ url: URL) throws {
+        try ingest(url, seenAt: Date())
+    }
+
+    mutating func ingest(_ url: URL, seenAt: Date, receiptBatch: NativeReceiptBatch? = nil) throws {
         let filename = url.lastPathComponent
         guard filename.hasPrefix("rollout-"), url.pathExtension == "jsonl" else { return }
         let filenameKey = Self.filenameKey(filename)
@@ -408,6 +605,7 @@ public struct Ledger: Equatable, Codable, Sendable {
         let identity = try rolloutIdentity(file.handle)
         var key = preferredKey
         var cursor = cursors[key] ?? cursors[filename] ?? Cursor()
+        var native: NativeImport?
 
         if let identity {
             indexExistingRollouts()
@@ -420,6 +618,22 @@ public struct Ledger: Equatable, Codable, Sendable {
                 // A genuinely new rollout can replace a file while keeping its filename.
                 key = filenameKey + "." + hash
                 cursor = cursors[key] ?? Cursor()
+            }
+            let ownerKey = identity.session.base64EncodedString()
+            if let fence = nativeStart, let born = identity.threadCreatedAt, let created = identity.createdAt,
+               born > fence, born <= created, created <= seenAt {
+                let authoritative = nativeOwners?[ownerKey] == true
+                let alreadySeen = cursors[key] != nil || cursors[filename] != nil
+                // Incomplete legacy history from multiple pre-adoption generations
+                // cannot safely switch to the new source mid-stream.
+                let competingGeneration = !authoritative && cursors.contains {
+                    $0.key != key && $0.value.sessionHash == identity.session
+                }
+                if (!alreadySeen || cursor.nativeCandidate == true), !competingGeneration {
+                    cursor.nativeCandidate = true
+                    native = NativeImport(owner: identity.session, dateRange: created...seenAt.addingTimeInterval(5),
+                                          known: nativeReceipts ?? [:], batch: receiptBatch, authoritative: authoritative)
+                }
             }
             cursor.sessionHash = identity.session
             cursor.rolloutHash = identity.rollout
@@ -472,14 +686,14 @@ public struct Ledger: Equatable, Codable, Sendable {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
                 if count == 0 { break }
-                func consumeChunk() {
-                    buffer.withUnsafeBytes { chunk in
+                func consumeChunk() throws {
+                    try buffer.withUnsafeBytes { chunk in
                         var start = 0
                         while start < count {
                             let newline = Self.firstByte(10, in: chunk, from: start, to: count)
                             let end = newline ?? count
                             let length = end - start
-                            if state == .buffering, !cursor.forked {
+                            if state == .buffering, !cursor.forked || native != nil {
                                 // Inspect in-place, including rows that continue across chunks.
                                 // Search enough of a split header to avoid retaining the body when possible.
                                 let bytes = UnsafeRawBufferPointer(rebasing: chunk[start..<end])
@@ -505,7 +719,7 @@ public struct Ledger: Equatable, Codable, Sendable {
                             if state == .oversized {
                                 additions.skippedRecords += 1
                             } else if state == .buffering, !pending.isEmpty {
-                                additions.applyRelevant(pending, cursor: &cursor)
+                                try additions.applyRelevant(pending, cursor: &cursor, native: &native)
                             }
                             pending.removeAll(keepingCapacity: true)
                             state = .buffering
@@ -516,9 +730,9 @@ public struct Ledger: Equatable, Codable, Sendable {
                     }
                 }
                 #if canImport(Darwin)
-                autoreleasepool { consumeChunk() }
+                try autoreleasepool { try consumeChunk() }
                 #else
-                consumeChunk()
+                try consumeChunk()
                 #endif
             }
         }
@@ -532,6 +746,26 @@ public struct Ledger: Equatable, Codable, Sendable {
         }
         if key != filename { cursors.removeValue(forKey: filename) }
         cursors[key] = cursor
+        let nativeChanges = native.map { ($0.owner, $0.authoritative, $0.added, $0.issues) }
+        native = nil
+        if let (owner, authoritative, receipts, issues) = nativeChanges {
+            if authoritative {
+                if nativeOwners == nil { nativeOwners = [:] }
+                nativeOwners?[owner.base64EncodedString()] = true
+            }
+            if !receipts.isEmpty {
+                if let receiptBatch {
+                    try receiptBatch.stage(receipts)
+                } else {
+                    if nativeReceipts == nil { nativeReceipts = [:] }
+                    for (key, value) in receipts { nativeReceipts?[key] = value.digest }
+                }
+            }
+            if issues != NativeUsageIssues() {
+                if nativeIssues == nil { nativeIssues = NativeUsageIssues() }
+                nativeIssues?.add(issues)
+            }
+        }
         for (day, usage) in additions.days { days[day, default: Usage()].add(usage) }
         if let localized = additions.localDays, !localized.isEmpty {
             if localDays == nil { localDays = [:] }
@@ -543,7 +777,7 @@ public struct Ledger: Equatable, Codable, Sendable {
 }
 
 public enum LocalStore {
-    private static let currentLedgerVersion = 2
+    private static let currentLedgerVersion = 3
 
     public static func directory() throws -> URL {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -652,15 +886,14 @@ public enum LocalStore {
     public static func refreshUsage() throws -> UsageSummary {
         let folder = try directory()
         return try withUsageLock(in: folder) {
-            let location = folder.appendingPathComponent("usage.json")
             var unreadableRollouts = 0
-            var summary = try updateLedger(at: location) { ledger in
+            var summary = try updateUsageDatabase(in: folder) { ledger, batch in
                 let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
                 let values = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 guard values.isDirectory == true, values.isSymbolicLink != true else {
                     throw CocoaError(.fileReadNoPermission)
                 }
-                unreadableRollouts = try importUsage(root: root, ledger: &ledger)
+                unreadableRollouts = try importUsage(root: root, ledger: &ledger, receiptBatch: batch)
             }
             summary.unreadableRollouts = unreadableRollouts
             return summary
@@ -669,23 +902,37 @@ public enum LocalStore {
 
     /// Clears Mac Monitor's primary and recovery copies. The original Codex rollouts are untouched.
     public static func clearUsage() throws {
-        try clearUsage(in: directory())
+        let folder = try directory()
+        try withUsageLock(in: folder) {
+            if let (primary, mirror, original, _) = try openUsageDatabases(in: folder) {
+                let batch = NativeReceiptBatch(primary: primary, mirror: mirror)
+                var empty = Ledger()
+                empty.migrate(to: databaseLedgerVersion, at: Date())
+                empty.revision = try nextRevision(after: original.revision)
+                try batch.clear()
+                empty.databaseReceiptCount = try batch.receiptCount()
+                try batch.commit(revision: empty.revision ?? 0, payload: encode(empty))
+            }
+            // The explicit clear also clears the old JSON rollback copies.
+            try clearUsageJSON(in: folder)
+        }
     }
 
     static func clearUsage(in folder: URL) throws {
-        try withUsageLock(in: folder) {
-            let location = folder.appendingPathComponent("usage.json")
-            let backupURL = folder.appendingPathComponent("usage-backup.json")
-            let (primary, backup) = try readCopies(primary: location, backup: backupURL)
-            let previous = max(primary.value?.revision ?? 0, backup.value?.revision ?? 0)
-            guard previous < UInt64.max else { throw CocoaError(.fileWriteUnknown) }
-            var empty = Ledger()
-            empty.version = currentLedgerVersion
-            empty.revision = previous + 1
-            let bytes = try encode(empty)
-            try writePrivate(bytes, to: backupURL)
-            try writePrivate(bytes, to: location)
-        }
+        try withUsageLock(in: folder) { try clearUsageJSON(in: folder) }
+    }
+
+    private static func clearUsageJSON(in folder: URL) throws {
+        let location = folder.appendingPathComponent("usage.json")
+        let backupURL = folder.appendingPathComponent("usage-backup.json")
+        let (primary, backup) = try readCopies(primary: location, backup: backupURL)
+        let previous = max(primary.value?.revision ?? 0, backup.value?.revision ?? 0)
+        var empty = Ledger()
+        empty.migrate(to: currentLedgerVersion, at: Date())
+        empty.revision = try nextRevision(after: previous)
+        let bytes = try encode(empty)
+        try writePrivate(bytes, to: backupURL)
+        try writePrivate(bytes, to: location)
     }
 
     private enum LedgerCopy {
@@ -716,7 +963,8 @@ public enum LocalStore {
             let ledger = try decoder.decode(Ledger.self, from: data)
             // An older binary must not roll a future ledger back to a format it knows.
             guard (1...currentLedgerVersion).contains(ledger.version) else { throw CocoaError(.fileReadUnsupportedScheme) }
-            guard (0...1_000_000_000_000).contains(ledger.skippedRecords), ledger.days.values.allSatisfy(validTotals),
+            guard ledger.validNativeState, (0...1_000_000_000_000).contains(ledger.skippedRecords),
+                  ledger.days.values.allSatisfy(validTotals),
                   ledger.localDays?.values.allSatisfy(validTotals) ?? true else { return .damaged }
             return .available(ledger)
         } catch is DecodingError {
@@ -746,14 +994,13 @@ public enum LocalStore {
         throw CocoaError(.fileReadCorruptFile)
     }
 
-    static func updateLedger(at location: URL, update: (inout Ledger) throws -> Void) throws -> UsageSummary {
+    static func updateLedger(at location: URL, now: Date = Date(), update: (inout Ledger) throws -> Void) throws -> UsageSummary {
         let backupURL = location.deletingLastPathComponent().appendingPathComponent("usage-backup.json")
         let (primary, backup) = try readCopies(primary: location, backup: backupURL)
         let original = try latestLedger(primary: primary, backup: backup)
         let restored = original != nil && original != primary.value
         var ledger = original ?? Ledger()
-        ledger.normalizeLegacyKeys()
-        ledger.version = currentLedgerVersion
+        ledger.migrate(to: currentLedgerVersion, at: now)
         try update(&ledger)
         if ledger != original {
             let previous = ledger.revision ?? 0
@@ -771,8 +1018,173 @@ public enum LocalStore {
         return UsageSummary(ledger, restored: restored)
     }
 
+    private static let databaseLedgerVersion = 4
+
+    private enum DatabaseReplica {
+        case missing, damaged, available(ReceiptDatabase, Ledger)
+
+        var state: (database: ReceiptDatabase, ledger: Ledger)? {
+            if case let .available(database, ledger) = self { return (database, ledger) }
+            return nil
+        }
+    }
+
+    private static func nextRevision(after previous: UInt64?) throws -> UInt64 {
+        let revision = previous ?? 0
+        guard revision < UInt64.max else { throw CocoaError(.fileWriteUnknown) }
+        return revision + 1
+    }
+
+    private static func readDatabase(at url: URL) throws -> DatabaseReplica {
+        do {
+            let database = try ReceiptDatabase(url: url)
+            let row = try database.state()
+            let decoder = JSONDecoder()
+            guard let header = try? decoder.decode(LedgerVersion.self, from: row.payload) else {
+                return .damaged
+            }
+            guard header.version == databaseLedgerVersion else { throw ReceiptDatabaseError.unsupportedSchema }
+            let ledger = try decoder.decode(Ledger.self, from: row.payload)
+            guard row.revision == ledger.revision, ledger.validNativeState,
+                  row.receiptCount == ledger.databaseReceiptCount,
+                  (0...1_000_000_000_000).contains(ledger.skippedRecords), ledger.days.values.allSatisfy(validTotals),
+                  ledger.localDays?.values.allSatisfy(validTotals) ?? true else { return .damaged }
+            return .available(database, ledger)
+        } catch let error as POSIXError where error.code == .ENOENT {
+            return .missing
+        } catch ReceiptDatabaseError.damaged {
+            return .damaged
+        } catch is DecodingError {
+            return .damaged
+        }
+    }
+
+    private static func newestDatabase(_ primary: DatabaseReplica, _ mirror: DatabaseReplica)
+        throws -> (database: ReceiptDatabase, ledger: Ledger)? {
+        if let first = primary.state {
+            if let second = mirror.state {
+                let revision = first.ledger.revision ?? 0
+                let mirrorRevision = second.ledger.revision ?? 0
+                if revision == mirrorRevision, first.ledger != second.ledger {
+                    throw ReceiptDatabaseError.damaged
+                }
+                if mirrorRevision > revision { return second }
+            }
+            return first
+        }
+        if let second = mirror.state { return second }
+        if case .missing = primary, case .missing = mirror { return nil }
+        // Existing databases may hold newer native receipts absent from the old JSON;
+        // a stale rollback copy cannot safely substitute for two damaged replicas.
+        throw ReceiptDatabaseError.damaged
+    }
+
+    private static func databaseURLs(in folder: URL) -> (primary: URL, mirror: URL) {
+        (folder.appendingPathComponent("usage.sqlite"), folder.appendingPathComponent("usage-backup.sqlite"))
+    }
+
+    private static let establishedDatabaseRecord = Data("Mac Monitor SQLite ledger v4\n".utf8)
+
+    private static func markerURL(in folder: URL) -> URL {
+        folder.appendingPathComponent("usage.sqlite-established")
+    }
+
+    private static func confirmDatabaseEstablished(in folder: URL) throws {
+        let marker = markerURL(in: folder)
+        if try readData(from: marker) == establishedDatabaseRecord { return }
+        try writePrivate(establishedDatabaseRecord, to: marker)
+        try synchronizeDirectory(folder)
+    }
+
+    private static func synchronizeDirectory(_ folder: URL) throws {
+        let directory = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard directory >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(directory) }
+        guard fsync(directory) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
+    private static func installDatabase(at destination: URL, initialize: (ReceiptDatabase) throws -> Void) throws {
+        let folder = destination.deletingLastPathComponent()
+        let temporary = folder.appendingPathComponent(".usage-store-" + UUID().uuidString)
+        defer { unlink(temporary.path) }
+        do {
+            let database = try ReceiptDatabase(url: temporary, create: true)
+            try initialize(database)
+        }
+        guard rename(temporary.path, destination.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        try synchronizeDirectory(folder)
+    }
+
+    private static func openUsageDatabases(in folder: URL)
+        throws -> (primary: ReceiptDatabase, mirror: ReceiptDatabase, ledger: Ledger, restored: Bool)? {
+        let urls = databaseURLs(in: folder)
+        let primary = try readDatabase(at: urls.primary)
+        let mirror = try readDatabase(at: urls.mirror)
+        guard let newest = try newestDatabase(primary, mirror) else {
+            guard try readData(from: markerURL(in: folder)) == nil else { throw ReceiptDatabaseError.damaged }
+            return nil
+        }
+        try confirmDatabaseEstablished(in: folder)
+        let restored = primary.state?.ledger.revision != newest.ledger.revision
+        func synchronized(_ copy: DatabaseReplica, at url: URL) throws -> ReceiptDatabase {
+            if let copy = copy.state, copy.ledger.revision == newest.ledger.revision { return copy.database }
+            try installDatabase(at: url) { try newest.database.copyContents(to: $0) }
+            return try ReceiptDatabase(url: url)
+        }
+        return (try synchronized(primary, at: urls.primary), try synchronized(mirror, at: urls.mirror), newest.ledger, restored)
+    }
+
+    private static func migrateUsageDatabase(in folder: URL, at now: Date)
+        throws -> (primary: ReceiptDatabase, mirror: ReceiptDatabase, ledger: Ledger, restored: Bool) {
+        let (json, backup) = try readCopies(primary: folder.appendingPathComponent("usage.json"),
+                                            backup: folder.appendingPathComponent("usage-backup.json"))
+        var ledger = try latestLedger(primary: json, backup: backup) ?? Ledger()
+        let legacyReceipts = ledger.nativeReceipts?.mapValues { NativeReceiptRow(digest: $0, utcDay: nil, credited: nil) } ?? [:]
+        ledger.nativeReceipts = nil
+        ledger.databaseReceiptCount = Int64(legacyReceipts.count)
+        ledger.migrate(to: databaseLedgerVersion, at: now)
+        let revision = try nextRevision(after: ledger.revision)
+        ledger.revision = revision
+        let payload = try encode(ledger)
+        let urls = databaseURLs(in: folder)
+        try installDatabase(at: urls.mirror) { database in
+            try database.begin()
+            try database.insert(legacyReceipts)
+            try database.writeState(revision: revision, payload: payload)
+            try database.commit()
+        }
+        let mirror = try ReceiptDatabase(url: urls.mirror)
+        try installDatabase(at: urls.primary) { try mirror.copyContents(to: $0) }
+        try confirmDatabaseEstablished(in: folder)
+        return (try ReceiptDatabase(url: urls.primary), mirror, ledger, false)
+    }
+
+    // The caller holds the process lock in the normal app entry points.
+    static func updateUsageDatabase(in folder: URL, now: Date = Date(),
+                                    update: (inout Ledger, NativeReceiptBatch) throws -> Void) throws -> UsageSummary {
+        let (primary, mirror, original, restored) = try openUsageDatabases(in: folder) ?? migrateUsageDatabase(in: folder, at: now)
+        let batch = NativeReceiptBatch(primary: primary, mirror: mirror)
+        var ledger = original
+        try update(&ledger, batch)
+        if ledger != original {
+            let revision = try nextRevision(after: ledger.revision)
+            ledger.revision = revision
+            ledger.lastImportedAt = now
+            ledger.databaseReceiptCount = try batch.receiptCount()
+            try batch.commit(revision: revision, payload: encode(ledger))
+        }
+        return UsageSummary(ledger, restored: restored)
+    }
+
     public static func loadUsageAnalysis() throws -> UsageAnalysis? {
         let folder = try directory()
+        let urls = databaseURLs(in: folder)
+        if let current = try newestDatabase(readDatabase(at: urls.primary), readDatabase(at: urls.mirror)) {
+            return UsageAnalysis(current.ledger)
+        }
+        guard try readData(from: markerURL(in: folder)) == nil else { throw ReceiptDatabaseError.damaged }
         let (primary, backup) = try readCopies(primary: folder.appendingPathComponent("usage.json"),
                                                backup: folder.appendingPathComponent("usage-backup.json"))
         return try latestLedger(primary: primary, backup: backup).map(UsageAnalysis.init)
@@ -780,6 +1192,10 @@ public enum LocalStore {
 
     @discardableResult
     public static func importUsage(root: URL, ledger: inout Ledger) throws -> Int {
+        try importUsage(root: root, ledger: &ledger, receiptBatch: nil)
+    }
+
+    private static func importUsage(root: URL, ledger: inout Ledger, receiptBatch: NativeReceiptBatch?) throws -> Int {
         var unreadable = 0
         let manager = FileManager.default
         let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isRegularFileKey]
@@ -797,8 +1213,10 @@ public enum LocalStore {
                     if metadata.isSymbolicLink == true { files.skipDescendants(); continue }
                     if metadata.isRegularFile == true,
                        url.pathExtension == "jsonl", url.lastPathComponent.hasPrefix("rollout-") {
-                        try ledger.ingest(url)
+                        try ledger.ingest(url, seenAt: Date(), receiptBatch: receiptBatch)
                     }
+                } catch let error as ReceiptDatabaseError {
+                    throw error
                 } catch let error as POSIXError where error.code == .ENOENT {
                     // An active rollout can move into archived_sessions during enumeration.
                     continue
@@ -847,6 +1265,7 @@ public struct UsageSummary: Codable, Sendable {
     public let restored: Bool
     public let refreshedAt: Date?
     public let unattributedForks: Int?
+    public let nativeIssues: NativeUsageIssues?
     public let openTurns: Int?
     public fileprivate(set) var unreadableRollouts: Int?
 
@@ -854,6 +1273,7 @@ public struct UsageSummary: Codable, Sendable {
         self.restored = restored
         refreshedAt = now
         unattributedForks = ledger.forkCount
+        nativeIssues = ledger.nativeIssues
         openTurns = ledger.openTurns
         conflicts = ledger.conflicts
         daily = (0..<30).reversed().map { ago in

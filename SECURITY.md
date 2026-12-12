@@ -5,9 +5,15 @@ To report a vulnerability, use the repository's private reporting option when av
 ## Local collection and storage
 
 - The Apple silicon hardware collector runs a separately installed `macmon pipe` with fixed arguments, direct process invocation and read-only hardware access. Its native data coverage depends on the host and the installed version. Mac Monitor runs under your normal user account and exposes no listening port.
-- The Codex importer accepts owner-owned regular files, skips symlinked entries and directories, and bounds individual record size. It uses the fields needed for usage, event attribution and import checkpoints. Persisted data consists of aggregates and checkpoint metadata. Raw prompts, responses and tool content are excluded from the ledger.
-- The app writes owner-only local JSON atomically. The usage ledger keeps daily aggregates and a revisioned recovery mirror. The mirror protects against an interrupted write or an unreadable primary file. Both files are on the same disk. Benchmark history keeps recent measurements for seven days. A user-selected export includes daily UTC aggregates only.
+- The Codex importer accepts owner-owned regular files, skips symlinked entries and directories, and bounds individual record size. It uses the fields needed for usage, event attribution and import checkpoints. Persisted data includes aggregates, import checkpoints and hashed request identifiers with numerical counts. Raw prompts, responses and tool content are excluded from the ledger.
+- The usage ledger keeps daily aggregates and a revisioned recovery mirror on the same disk. Other local files use owner-only atomic JSON writes. Benchmark history keeps recent measurements for seven days. A user-selected export includes daily UTC aggregates only.
 - The macOS user account and its local processes are part of the trust boundary. Keep the support folder private and protect it with the same backups as other local application data.
+
+### SQLite ledger and rollback
+
+The active ledger uses two owner-only SQLite files. Each replica commits daily totals, import cursors, hashed receipt identifiers and credited numeric usage in one transaction. The original JSON pair remains available for pre-upgrade rollback. Keep both SQLite replicas and the establishment marker together when backing up the current ledger. To return to an older app, preserve the SQLite set separately and restore the pre-upgrade app with its matching JSON pair. Usage recorded after that upgrade remains in the SQLite set.
+
+A refresh recovers from the newest complete SQLite replica. The establishment marker prevents rebuilding current data from older JSON when both database files are lost. An explicit clear from Mac Monitor clears the active ledger and the original JSON pair.
 
 ## Manual connections
 

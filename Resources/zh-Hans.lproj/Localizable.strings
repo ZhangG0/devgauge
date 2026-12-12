@@ -197,3 +197,9 @@
 "Short sample · approximate" = "采样偏短 · 估算值";
 "Variable samples · approximate" = "样本波动 · 估算值";
 "Includes request overhead · approximate" = "包含请求开销 · 估算值";
+"Source: local Codex rollout records. Eligible new threads use per-request records when available. Earlier totals keep their original accounting." = "来源为本机 Codex rollout 日志。符合条件的新会话可按请求统计，既有用量沿用原统计口径。";
+"Uncertain changes in usage source: %lld" = "无法确认的用量来源切换：%lld";
+"Conflicting per-request records: %lld" = "用量冲突的逐请求记录：%lld";
+"Cumulative counts without corresponding requests: %lld" = "缺少匹配请求记录的累计计数：%lld";
+"Unusable per-request records: %lld" = "无法使用的逐请求记录：%lld";
+"Records excluded by the previous receipt limit: %lld" = "受旧收据上限影响的记录：%lld";

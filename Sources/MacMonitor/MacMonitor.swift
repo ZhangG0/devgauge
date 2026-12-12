@@ -138,7 +138,11 @@ import MonitorCore
         if !usageImportEnabled { state = .paused }
         else if usageError { state = .unavailable }
         else if let usage {
-            state = usage.conflicts > 0 || (usage.unreadableRollouts ?? 0) > 0 ? .partial : .ready
+            let hasRequestIssues = usage.nativeIssues.map {
+                $0.ambiguousTransitions > 0 || $0.responseConflicts > 0 || $0.unpairedLegacySamples > 0 ||
+                $0.capacityLimited > 0 || $0.malformedReceipts > 0
+            } ?? false
+            state = usage.conflicts > 0 || (usage.unreadableRollouts ?? 0) > 0 || hasRequestIssues ? .partial : .ready
         } else { state = .waiting }
         let safeName = name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
         return DeviceSnapshot(id: id, date: now, usage: usage, hardware: hardwareIsCurrent ? hardware : nil, traffic: traffic,

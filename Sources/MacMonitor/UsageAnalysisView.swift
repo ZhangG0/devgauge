@@ -103,7 +103,7 @@ struct UsageAnalysisView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        Text("Source: local Codex rollout counters. Recorded turns and coverage depend on the events available in local logs.")
+        Text("Source: local Codex rollout records. Eligible new threads use per-request records when available. Earlier totals keep their original accounting.")
             .font(.caption).foregroundStyle(.secondary)
         if let updated = model.usageUpdated {
             Text("Last refresh \(updated, format: .dateTime.month().day().hour().minute())")
@@ -119,7 +119,28 @@ struct UsageAnalysisView: View {
             if let count = summary.unattributedForks, count > 0 { Text("Excluded fork histories: \(count)").font(.caption).foregroundStyle(.secondary) }
             if let count = summary.openTurns, count > 0 { Text("Turns without a terminal event: \(count)").font(.caption).foregroundStyle(.secondary) }
             if let count = summary.unreadableRollouts, count > 0 { Text("Unreadable rollouts in the last scan: \(count)").font(.caption).foregroundStyle(.secondary) }
+            if let issues = summary.nativeIssues { nativeWarnings(issues) }
         }
+    }
+
+    @ViewBuilder private func nativeWarnings(_ issues: NativeUsageIssues) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if issues.ambiguousTransitions > 0 {
+                Text("Uncertain changes in usage source: \(issues.ambiguousTransitions)")
+            }
+            if issues.responseConflicts > 0 {
+                Text("Conflicting per-request records: \(issues.responseConflicts)")
+            }
+            if issues.unpairedLegacySamples > 0 {
+                Text("Cumulative counts without corresponding requests: \(issues.unpairedLegacySamples)")
+            }
+            if issues.malformedReceipts > 0 {
+                Text("Unusable per-request records: \(issues.malformedReceipts)")
+            }
+            if issues.capacityLimited > 0 {
+                Text("Records excluded by the previous receipt limit: \(issues.capacityLimited)")
+            }
+        }.font(.caption).foregroundStyle(.secondary)
     }
 
     private func bounds(for period: Period, dates: UsageDates, earliest: String?) -> (Date, Date) {
