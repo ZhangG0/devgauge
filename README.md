@@ -17,7 +17,7 @@ The script builds an ad-hoc signed app. Drag it into Applications if you want to
 
 ## Codex subscription benchmark
 
-Install the ChatGPT desktop app in `/Applications` or put the official Codex CLI in a standard Homebrew bin directory. In the Codex section of Mac Monitor, select **登录 ChatGPT** (Sign in with ChatGPT), open the official authorization page and enter the device code shown in the panel. Authorization status updates when you return. Sign-in and benchmarking are separate actions, and Mac Monitor uses a dedicated Codex profile.
+Install the ChatGPT desktop app in `/Applications` or put the official Codex CLI in a standard Homebrew bin directory. In the Codex section of Mac Monitor, select **登录 ChatGPT** (Sign in with ChatGPT), copy the device code from the panel, then open the official authorization page and paste it. Authorization status updates when you return. Sign-in and benchmarking are separate actions, and Mac Monitor uses a dedicated Codex profile.
 
 The Codex button sends one synthetic counting prompt through the local [Codex App Server](https://learn.chatgpt.com/docs/app-server). The process uses stdio and a temporary turn with shell tools, web search, plugins and hooks disabled. The benchmark checks for managed ChatGPT authentication before submitting a turn. API-key authentication is rejected. It can consume subscription quota.
 

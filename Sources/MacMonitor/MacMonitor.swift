@@ -186,6 +186,7 @@ struct Panel: View {
     @ObservedObject var model: Model
     @AppStorage("usageScope") private var scope = 0
     @State private var expanded = false
+    @State private var copiedDeviceCode = false
     private func number(_ value: Double?, _ unit: String = "", digits: Int = 0) -> String { guard let value, value.isFinite else { return "—" }; return String(format: "%.*f", digits, value) + unit }
     private func tokens(_ n: Int64) -> String { n >= 1_000_000 ? String(format: "%.2fM", Double(n)/1e6) : n >= 1000 ? String(format: "%.1fK", Double(n)/1000) : String(n) }
     private var totals: Usage? {
@@ -239,6 +240,12 @@ struct Panel: View {
                     Text("在 OpenAI 页面输入设备码，完成后返回。").font(.caption)
                     HStack {
                         Text(code.userCode).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                        Button(copiedDeviceCode ? "已复制" : "复制") {
+                            let pasteboard = NSPasteboard.general
+                            pasteboard.clearContents()
+                            copiedDeviceCode = pasteboard.setString(code.userCode, forType: .string)
+                        }
+                        .accessibilityLabel(copiedDeviceCode ? "设备码已复制" : "复制设备码")
                         Spacer()
                         Link("打开授权页面", destination: code.verificationURL)
                     }
@@ -262,7 +269,9 @@ struct Panel: View {
             Text("本机日志 · UTC 日界 · 部分覆盖").font(.caption2).foregroundStyle(.secondary)
             if let l = model.usage, l.skippedRecords > 0 { Text("已跳过 \(l.skippedRecords) 条不明确或不支持的记录").font(.caption2).foregroundStyle(.secondary) }
         }.padding(14).frame(width: 350)
-
+            .onChange(of: model.codexDeviceCode?.userCode) {
+                copiedDeviceCode = false
+            }
     }
     func line(_ name: String, _ value: String) -> some View { HStack { Text(name).foregroundStyle(.secondary); Spacer(); Text(value).monospacedDigit() }.font(.subheadline) }
     func value(_ name: String, _ value: String, trailing: Bool = false) -> some View {
