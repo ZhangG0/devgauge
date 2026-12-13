@@ -553,11 +553,11 @@ struct QuotaView: View {
             HStack {
                 Text("Codex subscription").font(.headline)
                 Spacer()
-                Button(model.quotaBusy ? "Checking…" : "Refresh Limits") { Task { await model.refreshQuota() } }
+                Button(model.quotaBusy ? "Checking…" : "Check Remaining Quota") { Task { await model.refreshQuota() } }
                     .disabled(model.quotaBusy || model.codexRunning || model.codexChecking || model.codexSigningIn)
             }
             if model.quotaError {
-                Label("Could not refresh limits. Check sign-in and retry.", systemImage: "exclamationmark.circle")
+                Label("Could not check remaining quota. Check sign-in and retry.", systemImage: "exclamationmark.circle")
                     .foregroundStyle(.secondary)
             }
             if let overview = model.quota { SubscriptionQuotaRows(overview: overview) }

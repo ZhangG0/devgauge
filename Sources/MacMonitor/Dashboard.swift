@@ -60,26 +60,97 @@ struct Dashboard: View {
                 }
                 .frame(maxWidth: 900, alignment: .leading)
                 .padding(24)
+                .frame(maxWidth: .infinity)
             }
             .monospacedDigit()
         }
     }
 
     private var overview: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            GroupBox("This Mac") { SystemReadings(model: model).padding(.vertical, 6) }
-            GroupBox("Live traffic") { TrafficReadings(model: model).padding(.vertical, 6) }
-            GroupBox("Codex · Local log") {
-                VStack(alignment: .leading, spacing: 8) {
-                    LabeledContent("Today · UTC", value: model.usage?.today.total.formatted() ?? "—")
-                    LabeledContent("Last 7 days", value: model.usage?.week.total.formatted() ?? "—")
-                    LabeledContent("All recorded usage", value: model.usage?.all.total.formatted() ?? "—")
-                    if let updated = model.usageUpdated {
-                        LabeledContent { Text(updated, style: .relative) } label: { Text("Last refresh") }
-                    }
-                }.padding(.vertical, 6)
+        VStack(alignment: .leading, spacing: 20) {
+            SystemReadings(model: model)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 12) {
+                    trafficSummary.frame(minWidth: 175, maxWidth: .infinity)
+                    usageSummary.frame(minWidth: 248, maxWidth: .infinity)
+                }
+                VStack(spacing: 12) {
+                    trafficSummary
+                    usageSummary
+                }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var trafficSummary: some View {
+        OverviewCard("Live traffic", icon: "arrow.up.arrow.down") {
+            HStack(alignment: .top, spacing: 10) {
+                transfer("Download", icon: "arrow.down", bytes: model.traffic?.downloadBytesPerSecond)
+                transfer("Upload", icon: "arrow.up", bytes: model.traffic?.uploadBytesPerSecond)
+            }
+        }
+    }
+
+    private func transfer(_ title: LocalizedStringKey, icon: String, bytes: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(title, systemImage: icon)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(bytes.map(TrafficReadings.rate) ?? "—")
+                .font(.title3.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var usageSummary: some View {
+        OverviewCard("Codex · Local log", icon: "waveform.path.ecg") {
+            VStack(alignment: .leading, spacing: 9) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Today · UTC").font(.caption).foregroundStyle(.secondary)
+                    Text(model.usage?.today.total.formatted() ?? "—")
+                        .font(.title.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.72)
+                }
+                .accessibilityElement(children: .combine)
+                Divider()
+                LabeledContent("Last 7 days", value: model.usage?.week.total.formatted() ?? "—")
+                LabeledContent("All recorded usage", value: model.usage?.all.total.formatted() ?? "—")
+                if let updated = model.usageUpdated {
+                    LabeledContent { Text(updated, style: .relative) } label: { Text("Last refresh") }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+private struct OverviewCard<Content: View>: View {
+    let title: LocalizedStringKey
+    let icon: String
+    @ViewBuilder var content: Content
+
+    init(_ title: LocalizedStringKey, icon: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.icon = icon
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(title, systemImage: icon)
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            content
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -87,17 +158,82 @@ struct SystemReadings: View {
     @ObservedObject var model: Model
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            LabeledContent("CPU", value: Self.ratio(model.hardware?.cpu_active_ratio))
-            LabeledContent("GPU", value: Self.ratio(model.hardware?.gpu_active_ratio))
-            let memory = model.hardware?.memory
-            LabeledContent("Memory", value: Self.memoryValue(used: memory?.ram_usage, total: memory?.ram_total))
-            LabeledContent("Disk", value: model.disk)
+        VStack(alignment: .leading, spacing: 10) {
+            Label("This Mac", systemImage: "desktopcomputer")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    cpu.frame(minWidth: 122)
+                    gpu.frame(minWidth: 122)
+                    memory.frame(minWidth: 122)
+                    disk.frame(minWidth: 122)
+                }
+                VStack(spacing: 10) {
+                    HStack(spacing: 10) { cpu; gpu }
+                    HStack(spacing: 10) { memory; disk }
+                }
+            }
             if let temperature = model.hardware?.temp?.cpu_temp_avg {
-                LabeledContent("CPU temperature", value: temperature.formatted(.number.precision(.fractionLength(1))) + " °C")
+                HStack(spacing: 6) {
+                    Label("CPU temperature", systemImage: "thermometer.medium")
+                    Text(temperature.formatted(.number.precision(.fractionLength(1))) + " °C")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityElement(children: .combine)
             }
             HardwareNotices(model: model)
         }
+    }
+
+    private var cpu: some View {
+        tile("CPU", icon: "cpu", value: Self.ratio(model.hardware?.cpu_active_ratio), level: model.hardware?.cpu_active_ratio)
+    }
+
+    private var gpu: some View {
+        tile("GPU", icon: "square.stack.3d.up", value: Self.ratio(model.hardware?.gpu_active_ratio), level: model.hardware?.gpu_active_ratio)
+    }
+
+    private var memory: some View {
+        let reading = model.hardware?.memory
+        let level = reading.flatMap { value -> Double? in
+            guard let used = value.ram_usage, let total = value.ram_total, total > 0 else { return nil }
+            return used / total
+        }
+        return tile("Memory", icon: "memorychip", value: Self.memoryValue(used: reading?.ram_usage, total: reading?.ram_total), level: level)
+    }
+
+    private var disk: some View {
+        tile("Disk available", icon: "internaldrive", value: model.availableDisk, level: model.diskFreePercent)
+            .help(model.disk)
+    }
+
+    private func tile(_ title: LocalizedStringKey, icon: String, value: String, level: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.title3.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.primary.opacity(0.09))
+                    if let level, level.isFinite {
+                        Capsule().fill(Color.accentColor)
+                            .frame(width: proxy.size.width * min(1, max(0, level)))
+                    }
+                }
+            }
+            .frame(height: 4)
+            .accessibilityHidden(true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
     }
 
     static func ratio(_ value: Double?) -> String {
@@ -291,7 +427,7 @@ struct DashboardSettings: View {
                         .onChange(of: alerts) { if alerts { Task { await MonitorAlerts.requestAuthorization() } } }
                     Stepper("Alert below \(diskThreshold)% disk free", value: $diskThreshold, in: 1...50)
                     Stepper("Alert below \(quotaThreshold)% quota remaining", value: $quotaThreshold, in: 1...50)
-                    Text("The app checks quota alerts when you refresh limits. macOS Focus controls delivery.")
+                    Text("The app checks quota alerts when you check remaining quota. macOS Focus controls delivery.")
                         .font(.caption).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 6)

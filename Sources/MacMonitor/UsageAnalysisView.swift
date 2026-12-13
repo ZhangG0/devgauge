@@ -24,19 +24,18 @@ struct UsageAnalysisView: View {
     @State private var analysis: UsageAnalysis?
     @State private var error = false
     @State private var period = Period.month
-    @AppStorage("usageLocalDays") private var localDays = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
+            HStack(alignment: .center, spacing: 10) {
                 Picker("Range", selection: $period) {
                     ForEach(Period.allCases, id: \.self) { Text($0.title).tag($0) }
-                }.fixedSize()
-                Spacer()
-                Picker("Day boundary", selection: $localDays) {
-                    Text("UTC").tag(false)
-                    Text("Local").tag(true)
-                }.pickerStyle(.segmented).frame(width: 135)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                Text("Daily totals use UTC")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             if let analysis {
@@ -58,8 +57,8 @@ struct UsageAnalysisView: View {
     }
 
     @ViewBuilder private func analytics(_ analysis: UsageAnalysis) -> some View {
-        let zone = localDays ? analysis.localTimeZoneID.flatMap(TimeZone.init(identifier:)) ?? .current : TimeZone(secondsFromGMT: 0)!
-        let selected = localDays ? analysis.localDays : analysis.days
+        let zone = TimeZone.gmt
+        let selected = analysis.days
         let dates = UsageDates(timeZone: zone)
         let bounds = bounds(for: period, dates: dates, earliest: selected.keys.min())
         let rows = dates.rows(start: bounds.0, end: bounds.1, data: selected)
@@ -86,7 +85,7 @@ struct UsageAnalysisView: View {
                 BarMark(x: .value("Date", row.date, unit: .day, calendar: dates.calendar),
                         y: .value("Token", row.usage.total))
                     .foregroundStyle(.tint)
-                    .accessibilityLabel(row.date.formatted(.dateTime.month().day()))
+                    .accessibilityLabel(row.date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: zone)))
                     .accessibilityValue(row.usage.total.formatted())
             }
             .environment(\.calendar, dates.calendar)
@@ -96,13 +95,6 @@ struct UsageAnalysisView: View {
 
         let yearStart = dates.calendar.dateInterval(of: .year, for: dates.today)?.start ?? dates.today
         heatmap(dates: dates, start: yearStart, data: selected)
-        if localDays {
-            Text("Local day boundary · \(zone.identifier)").font(.caption).foregroundStyle(.secondary)
-            if analysis.hasLegacyUTCTotals {
-                Text("Previously imported totals are available in UTC. Local days cover events imported after the migration.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
         Text("Source: local Codex rollout records. Eligible new threads use per-request records when available. Earlier totals keep their original accounting.")
             .font(.caption).foregroundStyle(.secondary)
         if let updated = model.usageUpdated {

@@ -22,6 +22,10 @@ import MonitorCore
     private var diskFree: Int64?
     private var diskCapacity: Int64?
     private var lastDiskRefresh: ContinuousClock.Instant?
+    var availableDisk: String {
+        guard let diskFree else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: diskFree, countStyle: .file)
+    }
     var diskFreePercent: Double? {
         guard let diskFree, let diskCapacity, diskCapacity > 0 else { return nil }
         return Double(diskFree) / Double(diskCapacity)

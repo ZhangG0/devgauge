@@ -39,7 +39,7 @@ open .build/MacMonitor.app
 
 ### 可选的 GitHub Copilot 额度
 
-在「AI 性能 → GitHub Copilot → 配置」中选择 Node.js、含有 `package.json` 的官方 SDK 安装目录和官方 Copilot CLI 可执行文件。「刷新额度」通过 SDK 的只读方法查询，使用 CLI 已有授权。应用只在点击查询时启动本机 SDK 进程，查询不会自动安装软件或开启 Copilot 会话。Copilot 与 Codex 的额度分别展示。如果服务端未返回额度桶，应用会提示当前授权下暂无可显示结果。 [GitHub Copilot SDK 用量与计费](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing)
+在「AI 性能 → GitHub Copilot → 配置」中选择 Node.js、含有 `package.json` 的官方 SDK 安装目录和官方 Copilot CLI 可执行文件。「查询剩余额度」通过 SDK 的只读方法查询，使用 CLI 已有授权。应用只在点击查询时启动本机 SDK 进程，查询不会自动安装软件或开启 Copilot 会话。Copilot 与 Codex 的额度分别展示。如果服务端未返回额度桶，应用会提示当前授权下暂无可显示结果。 [GitHub Copilot SDK 用量与计费](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing)
 
 ## 在同一 Dashboard 查看多台 Mac
 
@@ -61,7 +61,7 @@ open .build/MacMonitor.app
 
 总量为输入加输出。缓存输入已经包含在输入里，推理输出已经包含在输出里。例如输入 10 万、缓存 8 万、输出 2 万，总量是 12 万，缓存命中率是 80%。成功率以可识别的完成和失败轮次计算。
 
-UTC 视图包括全部已导入记录。本地日界按开始记录时保存的时区归入符合条件的新数据。旧账本只保留每日 UTC 汇总，切换到本地日界时可以返回 UTC 查看完整历史。符合条件的新 Codex 会话优先使用可识别的逐请求记录，既有汇总保留原统计口径。可在用量页查看来源、更新时间和异常提示。
+每日用量、图表和导出统一按 UTC 日统计，涵盖全部已导入记录。符合条件的新 Codex 会话优先使用可识别的逐请求记录，既有汇总保留原统计口径。可在用量页查看来源、更新时间和异常提示。
 
 当前账本位于 `~/Library/Application Support/MacMonitor/`，主库为 `usage.sqlite`，镜像为 `usage-backup.sqlite`。聚合用量不按时间清理。升级会保留旧账本每日汇总，原 JSON 文件用于回退。刷新时会选取修订号最高的完整数据库。如果 SQLite 主库和镜像都不可用，应用会提示失败，保留旧 JSON 以便恢复。测速历史保留七天。 [安全与隐私说明](SECURITY.md)
 

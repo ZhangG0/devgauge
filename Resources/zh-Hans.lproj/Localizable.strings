@@ -24,6 +24,7 @@
 "Last refresh" = "最近刷新";
 "Memory" = "内存";
 "Disk" = "磁盘";
+"Disk available" = "磁盘可用";
 "CPU temperature" = "CPU 温度";
 "Elevated memory pressure" = "内存压力较高";
 "Hardware data unavailable. Check macmon." = "硬件数据不可用，请检查 macmon。";
@@ -66,8 +67,8 @@
 "Run a Codex performance test?" = "测试 Codex 响应性能？";
 "This sends one synthetic prompt and may consume subscription quota." = "测试会发送一条合成请求，可能消耗订阅额度。";
 "Codex subscription" = "Codex 订阅额度";
-"Refresh Limits" = "刷新额度";
-"Could not refresh limits. Check sign-in and retry." = "额度刷新失败，请检查登录状态后重试。";
+"Check Remaining Quota" = "查询剩余额度";
+"Could not check remaining quota. Check sign-in and retry." = "无法查询剩余额度，请检查登录状态后重试。";
 "Plan: %@" = "订阅计划 %@";
 "%@ used · %@ remaining" = "已用 %@ · 剩余 %@";
 "Window" = "额度窗口";
@@ -111,7 +112,7 @@
 "Memory, disk and quota alerts" = "内存、磁盘与额度提醒";
 "Alert below %lld%% disk free" = "磁盘可用空间低于 %lld%% 时提醒";
 "Alert below %lld%% quota remaining" = "剩余额度低于 %lld%% 时提醒";
-"The app checks quota alerts when you refresh limits. macOS Focus controls delivery." = "刷新额度时检查提醒阈值。macOS 专注模式控制通知送达。";
+"The app checks quota alerts when you check remaining quota. macOS Focus controls delivery." = "查询剩余额度时检查提醒阈值。macOS 专注模式控制通知送达。";
 "Local data" = "本机数据";
 "Export Daily Usage…" = "导出每日用量…";
 "Could not export local usage." = "本机用量导出失败。";
@@ -120,7 +121,7 @@
 "Disk space is low" = "磁盘空间不足";
 "Codex quota is low" = "Codex 剩余额度不足";
 "Range" = "范围";
-"Day boundary" = "日界";
+"Daily totals use UTC" = "按 UTC 日统计";
 "Local" = "本地时区";
 "Codex usage could not be read." = "无法读取 Codex 用量。";
 "Waiting for the first local import…" = "正在等待首次本机导入…";
@@ -134,8 +135,6 @@
 "Average Token per recorded turn" = "每项已记录任务平均 Token";
 "Daily Token" = "每日 Token";
 "Activity this year" = "年度用量热力图";
-"Local day boundary · %@" = "本地日界 · %@";
-"Previously imported totals are available in UTC. Local days cover events imported after the migration." = "此前导入的用量按 UTC 保留。本地日界覆盖迁移后导入的事件。";
 "Source: local Codex rollout counters. Recorded turns and coverage depend on the events available in local logs." = "数据来自本机 Codex 日志计数器。任务和覆盖范围取决于本机可用日志。";
 "Usage was restored from the local backup." = "用量已从本机备份恢复。";
 "Skipped conflicting files: %lld" = "跳过的冲突文件：%lld";

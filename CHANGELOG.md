@@ -5,6 +5,7 @@
 ### Dashboard and device monitoring
 
 - Added a separate Dashboard for overview, devices, AI usage, AI performance, network and settings.
+- Make the Dashboard overview responsive, use a single UTC reporting day, and clarify that quota checks read remaining quota.
 - Add a Finder app icon and group the menu bar popover into hardware, traffic and daily Codex usage.
 - Reuse the menu bar popover while reopening on the same display, and stop foreground collectors when it closes.
 - Expanded private folder snapshots with device aliases and types, hardware-sample time, disk availability and thirty-day local token totals. Added snapshot status, conflict-copy selection, and confirmation before removing a device snapshot.
