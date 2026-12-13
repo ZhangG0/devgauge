@@ -590,7 +590,9 @@ struct Panel: View {
     private var localMetrics: Task<Void, Never>?
     private var statusMenuMonitor: Any?
     private var dashboardWindow: NSWindow?
+    private var dashboardRequested = false
     private var isSuspended = false
+    private var wakeCheck: Task<Void, Never>?
     private var configuredInterval: Int?
     private var preferences: Set<AnyCancellable> = []
     private lazy var alerts = MonitorAlerts(model: model)
@@ -643,7 +645,12 @@ struct Panel: View {
         }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        resumeCollection(notification)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        wakeCheck?.cancel()
         if let statusMenuMonitor { NSEvent.removeMonitor(statusMenuMonitor) }
         usageRefresh?.cancel()
         usageRefresh = nil
@@ -683,6 +690,8 @@ struct Panel: View {
     }
 
     @objc private func suspendPanel(_ notification: Notification) {
+        wakeCheck?.cancel()
+        wakeCheck = nil
         isSuspended = true
         panel?.close()
         model.group.suspend(true, model: model)
@@ -690,32 +699,61 @@ struct Panel: View {
     }
 
     @objc private func resumeCollection(_ notification: Notification) {
-        guard CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+        guard isSuspended, !resumeWhenDisplayIsReady(), wakeCheck == nil else { return }
+        // A full wake can arrive before WindowServer has turned the display on.
+        wakeCheck = Task { [weak self] in
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                if self.resumeWhenDisplayIsReady() { return }
+            }
+            self?.wakeCheck = nil
+        }
+    }
+
+    private func resumeWhenDisplayIsReady() -> Bool {
+        guard CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return false }
+        wakeCheck?.cancel()
+        wakeCheck = nil
         isSuspended = false
         model.group.suspend(false, model: model)
+        if dashboardRequested, dashboardWindow?.isVisible != true, dashboardWindow?.isMiniaturized != true {
+            // Restore a system-dismissed Dashboard without taking keyboard focus.
+            dashboard().orderFrontRegardless()
+        }
         updateCollectors()
+        return true
     }
 
     @objc private func openDashboard() {
-        if dashboardWindow == nil {
-            let host = NSHostingController(rootView: Dashboard(model: model, group: model.group))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 660),
-                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                                  backing: .buffered, defer: false)
-            window.contentViewController = host
-            window.setContentSize(NSSize(width: 920, height: 660))
-            window.minSize = NSSize(width: 695, height: 490)
-            window.title = "Mac Monitor"
-            window.isReleasedWhenClosed = false
-            window.delegate = self
-            if !window.setFrameUsingName("MacMonitorDashboard") { window.center() }
-            window.setFrameAutosaveName("MacMonitorDashboard")
-            dashboardWindow = window
-        }
+        dashboardRequested = true
         NSApp.activate(ignoringOtherApps: true)
-        dashboardWindow?.makeKeyAndOrderFront(nil)
+        dashboard().makeKeyAndOrderFront(nil)
         panel?.close()
         updateCollectors()
+    }
+
+    private func dashboard() -> NSWindow {
+        if let dashboardWindow { return dashboardWindow }
+        let host = NSHostingController(rootView: Dashboard(model: model, group: model.group))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 660),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.contentViewController = host
+        window.setContentSize(NSSize(width: 920, height: 660))
+        window.minSize = NSSize(width: 695, height: 490)
+        window.title = "Mac Monitor"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        if !window.setFrameUsingName("MacMonitorDashboard") { window.center() }
+        window.setFrameAutosaveName("MacMonitorDashboard")
+        dashboardWindow = window
+        return window
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === dashboardWindow { dashboardRequested = false }
+        return true
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -725,8 +763,15 @@ struct Panel: View {
         updateCollectors()
     }
 
-    func windowDidMiniaturize(_ notification: Notification) { updateCollectors() }
-    func windowDidDeminiaturize(_ notification: Notification) { updateCollectors() }
+    func windowDidMiniaturize(_ notification: Notification) {
+        if !isSuspended { dashboardRequested = false }
+        updateCollectors()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        dashboardRequested = true
+        updateCollectors()
+    }
 
     private func updateCollectors() {
         let foreground = panel?.isShown == true || dashboardWindow.map { $0.isVisible && !$0.isMiniaturized } == true
