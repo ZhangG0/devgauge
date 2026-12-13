@@ -16,3 +16,6 @@ auth.json
 .codex/
 codex-benchmarks.json
 usage.lock
+usage-backup.json
+codex-benchmark-failures.json
+device-peer-cache.json

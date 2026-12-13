@@ -1,10 +1,37 @@
 # Security and privacy
 
-Report issues privately to the maintainer. Keep real Codex logs, screenshots containing personal information, account data and local state out of public issues and commits.
+To report a vulnerability, use the repository's private reporting option when available or contact the maintainer privately. Keep account details, source logs, credential material and identifying screenshots out of public issues. A synthetic reproduction is preferred. [Repository security page](https://github.com/ZhangG0/mac-monitor/security)
 
-- Hardware sampling uses `macmon pipe` on Apple silicon, a separately installed MIT-licensed tool. The app calls fixed executable paths and arguments without a shell, sudo, or a network listener. Baseline temperature and GPU coverage depend on the installed macmon version and hardware.
-- User-initiated network measurements use TLS with normal system verification and no redirects, cookies, account identity, or telemetry. Uploads contain generated zeros. No measurement results are sent.
-- The Codex benchmark uses officially documented App Server methods over stdio. Its Keychain authorization is owned by Codex. Mac Monitor reads only the authentication type and drops the rest of the RPC response. It does not open authentication files, read Keychain entries or receive access tokens. The launch environment does not inherit API keys or proxy variables. Codex can use the system-configured HTTP CONNECT proxy for the official HTTPS service, with normal TLS verification and without forwarding proxy credentials. Shell tools, plugins, apps, hooks, and web search are disabled. The effective configuration, ephemeral session, and approval mode must pass checks before a single fixed prompt is submitted. Benchmark text is never persisted by Mac Monitor. Codex CLI runtime files are directed to the private per-run scratch directory and removed when the process exits.
-- The rollout importer opens owner-owned regular files with no following of file symlinks, skips symlinked directories, limits record size and saves only daily counters and hashed import checkpoints. Files disappearing because of archiving can be re-discovered during the next scan. Concurrent malicious modification by a process already running as the same macOS user is outside the trust boundary.
-- The app writes owner-only JSON atomically inside an owner-only directory. Its binary contains no third-party Swift packages, credential sources or telemetry SDK. macmon and Codex are installed independently and are not redistributed.
-- The SwiftUI application does not open a network listener. Normal networking is limited to manual bandwidth and Codex subscription tests. ChatGPT and Work usage are not queried.
+## Local collection and storage
+
+- The Apple silicon hardware collector runs a separately installed `macmon pipe` with fixed arguments, direct process invocation and read-only hardware access. Its native data coverage depends on the host and the installed version. Mac Monitor runs under your normal user account and exposes no listening port.
+- The Codex importer accepts owner-owned regular files, skips symlinked entries and directories, and bounds individual record size. It uses the fields needed for usage, event attribution and import checkpoints. Persisted data includes aggregates, import checkpoints and hashed request identifiers with numerical counts. Raw prompts, responses and tool content are excluded from the ledger.
+- The usage ledger keeps daily aggregates and a revisioned recovery mirror on the same disk. Other local files use owner-only atomic JSON writes. Benchmark history keeps recent measurements for seven days. A user-selected export includes daily UTC aggregates only.
+- The macOS user account and its local processes are part of the trust boundary. Keep the support folder private and protect it with the same backups as other local application data.
+
+### SQLite ledger and rollback
+
+The active ledger uses two owner-only SQLite files. Each replica commits daily totals, import cursors, hashed receipt identifiers and credited numeric usage in one transaction. The original JSON pair remains available for pre-upgrade rollback. Keep both SQLite replicas and the establishment marker together when backing up the current ledger. To return to an older app, preserve the SQLite set separately and restore the pre-upgrade app with its matching JSON pair. Usage recorded after that upgrade remains in the SQLite set.
+
+A refresh recovers from the newest complete SQLite replica. The establishment marker prevents rebuilding current data from older JSON when both database files are lost. An explicit clear from Mac Monitor clears the active ledger and the original JSON pair.
+
+## Manual connections
+
+- Optional Copilot quota checks run the user-selected Node.js, official SDK and CLI as trusted local dependencies only on manual request. The CLI manages existing authentication. Mac Monitor and its adapter do not open credentials or start a session. Only quota bucket names, numerical limits and reset timestamps are returned; the adapter does not persist account data or enable telemetry.
+- The manual network test uses Cloudflare HTTPS endpoints and ephemeral requests with normal TLS validation. Redirects and cookies are disabled. Uploads use generated random bytes. Cloudflare receives the usual connection metadata such as the source IP.
+- The Codex reader and benchmark use the official App Server over standard input and output. The separate Mac Monitor profile uses the Keychain via Codex, with authorization through the official device flow. Mac Monitor handles a temporary device code and selects account type, plan and quota fields from server responses. Codex manages the Keychain and authentication tokens. Account names and emails are not retained by Mac Monitor.
+- The subprocess uses a restricted launch environment, a private working directory, a fixed OpenAI origin and standard TLS. It can use an applicable system HTTP CONNECT proxy without forwarding proxy credentials. The manual quota request opens no model turn.
+- The benchmark checks for a managed ChatGPT account and verifies the effective session configuration before sending one synthetic prompt in a temporary, read-only session. Shell tools, web search, hooks, plugins and apps are disabled. Mac Monitor retains numerical timings and the reported model, and discards benchmark text. A benchmark may use subscription quota.
+- There is no Mac Monitor telemetry SDK. The app uses Swift system frameworks. macmon and Codex are separate installations.
+
+## Optional device snapshots
+
+Sharing starts when a folder is selected. The active snapshot can contain a random installation ID, user-chosen alias and device type, sample times, hardware and network counters, the Codex collection state, and today, seven-day and thirty-day token totals. It contains no ledger, credentials, quota buckets, account identity or source path. Anyone who can read the folder can read the snapshot. Participants with write access can modify or forge it, so treat remote values as informational and use a dedicated private folder. Your sync service controls transport, access and any retained copies. Stopping sharing can optionally remove this installation's active file. The selected folder's last-known peer readings may be cached in an owner-only file on this Mac. Missing snapshots age out of the cache on refresh, and stopping or changing sharing clears it locally.
+
+## Optional shared usage receipts
+
+Device snapshot sharing and receipt sharing have separate controls. Receipt sharing starts only after approving a new group or confirming an existing folder fingerprint. The app remembers consent locally for that folder and checks the full namespace ID on each sync.
+
+The folder contains a group key and per-installation UTC day files. Receipt fields include a group-keyed request identifier, UTC date, four numerical token counts and an authentication tag. Shards add a random installation ID, revision and coverage state. No raw request ID, local source digest, account, quota, model name, file path or conversation content is shared. Everyone with folder access can read the counts and group key. A participant with write access and the key can forge records. Use a private folder among trusted participants.
+
+The app checks recorded versions and flags inconsistent or unavailable data. The verified subtotal only includes attributable receipts. Legacy aggregates and capped exports can leave incomplete coverage. The app publishes up to 2,048 receipts per installation per UTC day within a 30-day UTC window, and enforces a 16 MiB folder limit for receipt files. It removes its own expired files while syncing and attempts to remove its own published receipt files when you disable sharing. Your sync provider can retain older copies. Retry removal from the same folder if it is unavailable.

@@ -2,17 +2,39 @@
 import SwiftUI
 import AppKit
 import Darwin
+import Combine
 import MonitorCore
 
 @MainActor final class Model: ObservableObject {
+    let group = DeviceGroup()
+    private var usageDay: String?
+    var currentUsage: UsageSummary? {
+        guard usageImportEnabled, !usageError, usageDay == Ledger.day(Date()), let lastUsageRefresh,
+              lastUsageRefresh.duration(to: .now) < .seconds(90) else { return nil }
+        return usage
+    }
     @Published var hardware: Hardware?
     @Published var traffic: Traffic?
     private var trafficSampler = TrafficSampler()
     @Published var disk: String = "—"
+    private var sampledAt: Date?
+    @Published var collecting = false
+    private var diskFree: Int64?
+    private var diskCapacity: Int64?
+    private var lastDiskRefresh: ContinuousClock.Instant?
+    var diskFreePercent: Double? {
+        guard let diskFree, let diskCapacity, diskCapacity > 0 else { return nil }
+        return Double(diskFree) / Double(diskCapacity)
+    }
     @Published var thermal: String = ""
     @Published var network: NetworkResult?
     @Published var networkRunning = false
     @Published var networkError = false
+    @Published private(set) var networkIssues: [NetworkResult.Issue] = []
+    private var networkTask: Task<NetworkResult, Error>?
+    @Published private(set) var quota: SubscriptionQuota?
+    @Published private(set) var quotaBusy = false
+    @Published private(set) var quotaError = false
     @Published var codex: CodexResult?
     @Published var codexRunning = false
     @Published var codexError: String?
@@ -22,7 +44,11 @@ import MonitorCore
     @Published private(set) var codexDeviceCode: CodexDeviceCode?
     @Published private(set) var codexLoginError: String?
     private var codexLogin: Task<Void, Never>?
-    private var codexHistory: [CodexResult] = []
+    private var codexAccountTask: Task<Bool, Error>?
+    private var codexBenchmarkTask: Task<CodexResult, Error>?
+    private var codexQuotaTask: Task<SubscriptionQuota, Error>?
+    @Published private(set) var codexHistory: [CodexResult] = []
+    @Published private(set) var failedCodexAttempts: [Date] = []
     @Published var usage: UsageSummary?
     @Published var usageBusy = false
     @Published var usageError = false
@@ -30,27 +56,101 @@ import MonitorCore
     private var history: [NetworkResult] = []
     private var historyExpiry: Task<Void, Never>?
     private let retention: TimeInterval = 7 * 86_400
-    private var hardwareBusy = false
+    private var lastUsageRefresh: ContinuousClock.Instant?
+    private var lastFullUsageScan: ContinuousClock.Instant?
+    private var lastUsageAttempt: ContinuousClock.Instant?
+    private var rolloutWatch: RolloutWatch?
+    private var usageImportTask: Task<UsageSummary, Error>?
+    private var usageActive = false
+    @Published private(set) var usageUpdated: Date?
+    @Published var usageImportEnabled = UserDefaults.standard.object(forKey: "usageImportEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(usageImportEnabled, forKey: "usageImportEnabled") }
+    }
+    @Published private(set) var clearingUsage = false
+    @Published var backgroundSampling = UserDefaults.standard.bool(forKey: "backgroundSampling") {
+        didSet { UserDefaults.standard.set(backgroundSampling, forKey: "backgroundSampling") }
+    }
+    @Published var foregroundInterval = UserDefaults.standard.object(forKey: "foregroundInterval") as? Int ?? 1 {
+        didSet { UserDefaults.standard.set(foregroundInterval, forKey: "foregroundInterval") }
+    }
+    @Published var backgroundInterval = UserDefaults.standard.object(forKey: "backgroundInterval") as? Int ?? 30 {
+        didSet { UserDefaults.standard.set(backgroundInterval, forKey: "backgroundInterval") }
+    }
+    @Published var menuMetric = UserDefaults.standard.string(forKey: "menuMetric") ?? "icon" {
+        didSet { UserDefaults.standard.set(menuMetric, forKey: "menuMetric") }
+    }
     func stopSampling() {
         trafficSampler = TrafficSampler()
         traffic = nil
         hardware = nil
         disk = "—"
+        diskFree = nil
+        diskCapacity = nil
+        lastDiskRefresh = nil
         thermal = ""
+        sampledAt = nil
+        hardwareError = false
     }
 
-    func refreshHardware() async {
-        guard !hardwareBusy else { return }; hardwareBusy = true; defer { hardwareBusy = false }
-        let data = try? await Collectors.hardware()
-        guard !Task.isCancelled else { return }
-        hardware = data; hardwareError = data == nil
+    func sampleHardware(interval: Int) async {
+        while !Task.isCancelled {
+            do {
+                for try await sample in Collectors.hardwareStream(intervalMilliseconds: interval * 1000) {
+                    guard !Task.isCancelled else { return }
+                    hardware = sample
+                    sampledAt = Date()
+                    if hardwareError { hardwareError = false }
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                if hardware != nil { hardware = nil }
+                sampledAt = nil
+                if !hardwareError { hardwareError = true }
+            }
+            try? await Task.sleep(for: .seconds(5))
+        }
+    }
+
+    func refreshLocalMetrics() {
         traffic = trafficSampler.sample()
+        guard lastDiskRefresh.map({ $0.duration(to: .now) >= .seconds(30) }) ?? true else { return }
+        lastDiskRefresh = .now
         let home = FileManager.default.homeDirectoryForCurrentUser
         if let r = try? home.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey]), let available = r.volumeAvailableCapacity, let total = r.volumeTotalCapacity {
-            disk = String(format: "%.0f GB 可用 / %.0f GB", Double(available)/1e9, Double(total)/1e9)
+            diskFree = Int64(available)
+            diskCapacity = Int64(total)
+            let availableText = ByteCountFormatter.string(fromByteCount: Int64(available), countStyle: .file)
+            let totalText = ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
+            disk = String(localized: "\(availableText) free / \(totalText)")
+        } else {
+            diskFree = nil
+            diskCapacity = nil
+            disk = "—"
         }
-        switch ProcessInfo.processInfo.thermalState { case .fair: thermal = "热压力轻度升高"; case .serious: thermal = "热压力较高"; case .critical: thermal = "热压力严重"; default: thermal = "" }
+        switch ProcessInfo.processInfo.thermalState { case .fair: thermal = String(localized: "Slightly elevated thermal pressure"); case .serious: thermal = String(localized: "Elevated thermal pressure"); case .critical: thermal = String(localized: "Critical thermal pressure"); default: thermal = "" }
     }
+    func deviceSnapshot(id: UUID, name: String, type: String) -> DeviceSnapshot {
+        let now = Date()
+        let hardwareIsCurrent = sampledAt.map { now.timeIntervalSince($0) < Double(max(10, backgroundInterval * 3)) } == true
+        let usage = currentUsage
+        let state: DeviceSnapshot.CodexCollection
+        if !usageImportEnabled { state = .paused }
+        else if usageError { state = .unavailable }
+        else if let usage {
+            let hasRequestIssues = usage.nativeIssues.map {
+                $0.ambiguousTransitions > 0 || $0.responseConflicts > 0 || $0.unpairedLegacySamples > 0 ||
+                $0.capacityLimited > 0 || $0.malformedReceipts > 0
+            } ?? false
+            state = usage.conflicts > 0 || (usage.unreadableRollouts ?? 0) > 0 || hasRequestIssues ? .partial : .ready
+        } else { state = .waiting }
+        let safeName = name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        return DeviceSnapshot(id: id, date: now, usage: usage, hardware: hardwareIsCurrent ? hardware : nil, traffic: traffic,
+                              name: String(String.UnicodeScalarView(safeName)).trimmingCharacters(in: .whitespacesAndNewlines),
+                              deviceType: type, month: usage.map { $0.daily.reduce(0, +) },
+                              availableDiskBytes: diskFree, sampledAt: hardwareIsCurrent ? sampledAt : nil,
+                              collecting: collecting, codexCollection: state)
+    }
+
     func restoreBenchmarks() {
         restoreNetwork()
         restoreCodex()
@@ -59,7 +159,7 @@ import MonitorCore
 
     private func scheduleExpiry() {
         historyExpiry?.cancel()
-        let dates = history.map(\.date) + codexHistory.map(\.date)
+        let dates = history.map(\.date) + codexHistory.map(\.date) + failedCodexAttempts
         guard let earliest = dates.min() else { return }
         let delay = max(1, earliest.addingTimeInterval(retention).timeIntervalSinceNow + 1)
         historyExpiry = Task { [weak self] in
@@ -74,18 +174,54 @@ import MonitorCore
         do {
             let url = try LocalStore.directory().appendingPathComponent("benchmarks.json")
             let previous = try LocalStore.load([NetworkResult].self, from: url) ?? []
-            history = NetworkResult.retained(previous); network = history.last
+            history = NetworkResult.retained(previous)
+            network = history.last
+            networkIssues = network?.issues ?? []
             if previous.count != history.count { try LocalStore.save(history, to: url) }
         } catch { networkError = true }
     }
     func speedTest() async {
         guard !networkRunning, !codexRunning else { return }; networkRunning = true; networkError = false; defer { networkRunning = false }
-        let result = try? await Collectors.network()
-        guard let result else { networkError = true; return }
+        let previousIssues = networkIssues
+        networkIssues = []
+        let job = Task { try await Collectors.network() }
+        networkTask = job
+        defer { networkTask = nil }
+        let result: NetworkResult
+        do { result = try await job.value }
+        catch is CancellationError { networkIssues = previousIssues; return }
+        catch NetworkBenchmarkError.noMeasurements(let issues) {
+            networkIssues = issues
+            networkError = true
+            return
+        } catch { networkError = true; return }
+        networkIssues = result.issues ?? []
         history = NetworkResult.retained(history + [result]); network = result
         scheduleExpiry()
         do { try LocalStore.save(history, to: LocalStore.directory().appendingPathComponent("benchmarks.json")) } catch { networkError = true }
     }
+    func cancelNetwork() { networkTask?.cancel() }
+
+    func refreshQuota() async {
+        guard !quotaBusy, !codexRunning, !codexChecking, !codexSigningIn else { return }
+        quotaBusy = true
+        quotaError = false
+        let job = Task { try await CodexQuota().readQuotaCancellable() }
+        codexQuotaTask = job
+        defer {
+            codexQuotaTask = nil
+            quotaBusy = false
+        }
+        do {
+            quota = try await job.value
+            codexSignedIn = true
+        } catch is CancellationError {
+            return
+        } catch {
+            quotaError = true
+        }
+    }
+
     func restoreCodex() {
         do {
             let file = try LocalStore.directory().appendingPathComponent("codex-benchmarks.json")
@@ -93,18 +229,29 @@ import MonitorCore
             let now = Date()
             codexHistory = all.filter { $0.date >= now.addingTimeInterval(-retention) && $0.date <= now }
             codex = codexHistory.last
+            let failuresURL = try LocalStore.directory().appendingPathComponent("codex-benchmark-failures.json")
+            let failures = try LocalStore.load([Date].self, from: failuresURL) ?? []
+            failedCodexAttempts = failures.filter { $0 >= now.addingTimeInterval(-retention) && $0 <= now }
+            if failedCodexAttempts != failures { try LocalStore.save(failedCodexAttempts, to: failuresURL) }
             if codexHistory.count != all.count { try LocalStore.save(codexHistory, to: file) }
         } catch {
-            codexError = "测速历史读取失败"
+            codexError = String(localized: "Could not load test history")
         }
     }
 
     func refreshCodexAccount() async {
-        guard !codexChecking, !codexSigningIn, !codexRunning else { return }
+        guard !codexChecking, !codexSigningIn, !codexRunning, !quotaBusy else { return }
         codexChecking = true
-        defer { codexChecking = false }
+        let job = Task { try await CodexBenchmark.checkAccountCancellable() }
+        codexAccountTask = job
+        defer {
+            codexAccountTask = nil
+            codexChecking = false
+        }
         do {
-            codexSignedIn = try await Task.detached(priority: .utility) { try CodexBenchmark.isSignedIn() }.value
+            codexSignedIn = try await job.value
+        } catch is CancellationError {
+            return
         } catch {
             codexSignedIn = false
             codexLoginError = codexLoginMessage(error)
@@ -112,7 +259,7 @@ import MonitorCore
     }
 
     func signInToCodex() {
-        guard codexLogin == nil, !codexChecking, !codexRunning else { return }
+        guard codexLogin == nil, !codexChecking, !codexRunning, !quotaBusy else { return }
         codexSigningIn = true
         codexLoginError = nil
         codexError = nil
@@ -141,167 +288,308 @@ import MonitorCore
 
     private func codexLoginMessage(_ error: Error) -> String {
         switch error {
-        case CodexBenchmarkError.cliUnavailable: return "请安装 ChatGPT 桌面版，然后重新打开面板。"
-        case CodexBenchmarkError.unsafeConfiguration: return "登录配置未通过隔离检查。"
-        default: return "登录未完成。请检查网络和 ChatGPT 的设备授权设置，再试一次。"
+        case CodexBenchmarkError.cliUnavailable: return String(localized: "Install the official Codex CLI or the ChatGPT app.")
+        case CodexBenchmarkError.unsafeConfiguration: return String(localized: "The sign-in isolation check failed.")
+        default: return String(localized: "Sign-in failed. Check your connection and ChatGPT device authorization.")
         }
     }
 
     func benchmarkCodex() async {
-        guard codexSignedIn, !codexRunning, !networkRunning, !codexSigningIn else { return }
+        guard codexSignedIn, !codexRunning, !networkRunning, !codexSigningIn, !quotaBusy else { return }
         codexRunning = true
         codexError = nil
-        defer { codexRunning = false }
+        let job = Task { try await CodexBenchmark.runCancellable() }
+        codexBenchmarkTask = job
+        defer {
+            codexBenchmarkTask = nil
+            codexRunning = false
+        }
         do {
-            let result = try await Task.detached(priority: .utility) { try CodexBenchmark.run() }.value
+            let result = try await job.value
             restoreCodex()
             codexHistory.append(result)
             codex = result
             scheduleExpiry()
             try LocalStore.save(codexHistory, to: LocalStore.directory().appendingPathComponent("codex-benchmarks.json"))
+        } catch is CancellationError {
+            return
         } catch CodexBenchmarkError.cliUnavailable {
-            codexError = "未找到 Codex CLI"
+            codexError = String(localized: "Codex CLI unavailable")
         } catch CodexBenchmarkError.subscriptionRequired {
             codexSignedIn = false
-            codexError = "订阅授权已失效，请重新登录。"
+            codexError = String(localized: "The subscription authorization expired. Sign in again.")
         } catch CodexBenchmarkError.unsafeConfiguration {
-            codexError = "测速配置未通过隔离检查"
+            codexError = String(localized: "The test isolation check failed")
         } catch {
-            codexError = "测速未完成，请检查连接和订阅额度"
+            codexError = String(localized: "Test failed. Check connectivity and subscription limits.")
+            failedCodexAttempts.append(Date())
+            scheduleExpiry()
+            if let directory = try? LocalStore.directory() {
+                try? LocalStore.save(failedCodexAttempts, to: directory.appendingPathComponent("codex-benchmark-failures.json"))
+            }
+        }
+    }
+
+    func stopCodexWork() {
+        cancelCodexLogin()
+        codexAccountTask?.cancel()
+        codexBenchmarkTask?.cancel()
+        codexQuotaTask?.cancel()
+    }
+
+    func clearUsage() async throws {
+        guard !clearingUsage else { return }
+        clearingUsage = true
+        defer { clearingUsage = false }
+        usageImportEnabled = false
+        while usageBusy { try await Task.sleep(for: .milliseconds(100)) }
+        try await Task.detached(priority: .utility) { try LocalStore.clearUsage() }.value
+        usage = nil
+        usageDay = nil
+        lastFullUsageScan = nil
+        lastUsageRefresh = nil
+        usageUpdated = Date()
+        usageError = false
+        await group.exchange(self)
+    }
+
+    func setUsageActive(_ active: Bool) {
+        guard usageActive != active else { return }
+        usageActive = active
+        if !active {
+            rolloutWatch = nil
+            lastUsageAttempt = nil
+            usageImportTask?.cancel()
         }
     }
 
     func refreshUsage() async {
-        guard !usageBusy else { return }; usageBusy = true; usageError = false; defer { usageBusy = false }
-        let result = await Task.detached(priority: .utility) { () -> UsageSummary? in
-            guard let binary = Bundle.main.executableURL?.path,
-                  let data = try? ProcessRunner.run(binary, ["--import-usage"], timeout: 240) else { return nil }
-            return try? JSONDecoder().decode(UsageSummary.self, from: data)
-        }.value
-        if let result { usage = result } else { usageError = true }
+        guard usageActive, usageImportEnabled, !clearingUsage, !usageBusy else { return }
+        let now = ContinuousClock.now
+        let day = Ledger.day(Date())
+        if let lastUsageAttempt, lastUsageAttempt.duration(to: now) < .seconds(20) { return }
+
+        if rolloutWatch?.checkpoint.rootChanged == true {
+            rolloutWatch = nil
+        }
+        if rolloutWatch == nil {
+            let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+            rolloutWatch = RolloutWatch(codexRoot: root)
+        }
+        let watch = rolloutWatch
+        let checkpoint = watch?.checkpoint
+        let fullDue = lastFullUsageScan.map { $0.duration(to: now) >= .seconds(300) } ?? true
+        let fullScan = fullDue || usageError || usageDay != day || checkpoint?.requiresFullScan != false
+        let changed = checkpoint?.relativePaths ?? []
+        if !fullScan, changed.isEmpty {
+            lastUsageRefresh = now
+            return
+        }
+
+        guard let binary = Bundle.main.executableURL?.path else { usageError = true; return }
+        usageBusy = true
+        lastUsageAttempt = now
+        let job = Task {
+            if fullScan {
+                let data = try await ProcessRunner.runCancellable(binary, ["--import-usage"], timeout: 240)
+                return try JSONDecoder().decode(UsageSummary.self, from: data)
+            }
+            let input = try JSONEncoder().encode(changed)
+            let data = try await ProcessRunner.runCancellable(binary, ["--import-usage-delta"], timeout: 240, input: input)
+            let result = try JSONDecoder().decode(RolloutDeltaRefresh.self, from: data)
+            guard !result.outcome.requiresFullScan, let summary = result.summary else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            return summary
+        }
+        usageImportTask = job
+        defer {
+            usageImportTask = nil
+            usageBusy = false
+        }
+        do {
+            let result = try await job.value
+            guard usageActive, usageImportEnabled else { return }
+            usage = result
+            let completed = result.refreshedAt ?? Date()
+            usageDay = Ledger.day(completed)
+            if (result.unreadableRollouts ?? 0) == 0 {
+                if let checkpoint { watch?.acknowledge(checkpoint, fullScan: fullScan) }
+                if fullScan { lastFullUsageScan = now }
+            } else {
+                // A partial result triggers a full retry, even on a quiet stream.
+                lastFullUsageScan = nil
+            }
+            lastUsageRefresh = .now
+            usageUpdated = completed
+            usageError = false
+        } catch is CancellationError {
+            return
+        } catch {
+            usageError = true
+        }
     }
+
 }
 
 struct Panel: View {
+    static let width: CGFloat = 356
+
     @ObservedObject var model: Model
-    @AppStorage("usageScope") private var scope = 0
-    @State private var expanded = false
-    @State private var copiedDeviceCode = false
-    private func number(_ value: Double?, _ unit: String = "", digits: Int = 0) -> String { guard let value, value.isFinite else { return "—" }; return String(format: "%.*f", digits, value) + unit }
-    private func tokens(_ n: Int64) -> String { n >= 1_000_000 ? String(format: "%.2fM", Double(n)/1e6) : n >= 1000 ? String(format: "%.1fK", Double(n)/1000) : String(n) }
-    private var totals: Usage? {
-        guard let usage = model.usage else { return nil }
-        switch scope { case 0: return usage.today; case 1: return usage.week; default: return usage.all }
-    }
+    var dashboard: () -> Void
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack {
-                Text("Mac Monitor").font(.headline)
-                Spacer()
-                Button {
-                    NSApp.terminate(nil)
-                } label: {
-                    Image(systemName: "power")
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(width: 26, height: 24)
+        VStack(alignment: .leading, spacing: 13) {
+            header
+            system
+            traffic
+            codex
+        }
+        .padding(16)
+        .frame(width: Self.width)
+    }
+
+    private var header: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "waveform.path.ecg")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 30, height: 30)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
+            Text("Mac Monitor").font(.headline)
+            Spacer(minLength: 6)
+            Button(action: dashboard) {
+                Label("Dashboard", systemImage: "rectangle.split.2x1")
+            }
+            .controlSize(.small)
+            Button { NSApp.terminate(nil) } label: {
+                Image(systemName: "power").frame(width: 22, height: 22)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Quit Mac Monitor")
+            .help("Quit Mac Monitor")
+        }
+    }
+
+    private var system: some View {
+        let hardware = model.hardware
+        let memory = hardware?.memory
+        let memoryRatio = memory.flatMap { reading -> Double? in
+            guard let used = reading.ram_usage, let total = reading.ram_total, total > 0 else { return nil }
+            return used / total
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+                GridRow {
+                    metric("CPU", icon: "cpu", value: SystemReadings.ratio(hardware?.cpu_active_ratio),
+                           level: hardware?.cpu_active_ratio)
+                    metric("GPU", icon: "square.stack.3d.up", value: SystemReadings.ratio(hardware?.gpu_active_ratio),
+                           level: hardware?.gpu_active_ratio)
                 }
-                .buttonStyle(.borderless)
+                GridRow {
+                    metric("Memory", icon: "memorychip", value: SystemReadings.memoryValue(used: memory?.ram_usage, total: memory?.ram_total),
+                           level: memoryRatio)
+                    metric("Disk", icon: "internaldrive", value: model.disk, level: model.diskFreePercent)
+                }
+            }
+            if let temperature = hardware?.temp?.cpu_temp_avg {
+                LabeledContent("CPU temperature", value: temperature.formatted(.number.precision(.fractionLength(1))) + " °C")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            if model.hardwareError || (memory?.pressure_level ?? 0) >= 2 || !model.thermal.isEmpty {
+                HardwareNotices(model: model)
+            }
+        }
+    }
+
+    private func metric(_ title: LocalizedStringKey, icon: String, value: String, level: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
-                .accessibilityLabel("退出 Mac Monitor")
-                .help("退出 Mac Monitor")
+            Text(value)
+                .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            ProgressView(value: level.map { min(max($0, 0), 1) } ?? 0)
+                .progressViewStyle(.linear)
+                .controlSize(.mini)
+                .accessibilityHidden(true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var traffic: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Live traffic").font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 12) {
+                rate("Download", icon: "arrow.down", bytes: model.traffic?.downloadBytesPerSecond)
+                Divider().frame(height: 22)
+                rate("Upload", icon: "arrow.up", bytes: model.traffic?.uploadBytesPerSecond)
             }
-            Divider()
-            Text("系统").font(.headline)
-            metric("CPU", model.hardware?.cpu_active_ratio.map { $0 * 100 }, suffix: "%")
-            metric("GPU", model.hardware?.gpu_active_ratio.map { $0 * 100 }, suffix: "%")
-            let mem = model.hardware?.memory
-            line("内存", "\(number(mem?.ram_usage.map { $0 / 1_073_741_824 }, digits: 1)) / \(number(mem?.ram_total.map { $0 / 1_073_741_824 }, " GiB", digits: 1))")
-            line("磁盘", model.disk)
-            line("CPU 温度", number(model.hardware?.temp?.cpu_temp_avg, " °C", digits: 1))
-            if let p = mem?.pressure_level, p >= 2 { Text("内存压力较高").font(.caption).foregroundStyle(.orange) }
-            if !model.thermal.isEmpty { Text(model.thermal).font(.caption).foregroundStyle(.orange) }
-            if model.hardwareError { Text("硬件采集不可用：请安装 macmon 或检查兼容性").font(.caption).foregroundStyle(.secondary) }
-            Divider()
-            HStack { Text("网络").font(.headline); Spacer(); Button(model.networkRunning ? "测速中…" : "测速") { Task { await model.speedTest() } }.disabled(model.networkRunning || model.codexRunning).help("向 Cloudflare 测速端点收发合成数据") }
-            HStack(alignment: .top, spacing: 8) {
-                value("下载", number(model.network?.downloadMbps, " Mbps", digits: 1))
-                value("上传", number(model.network?.uploadMbps, " Mbps", digits: 1))
-                value("空闲延迟", number(model.network?.idleMs, " ms"), trailing: true)
-            }
-            if let date = model.network?.date { Text("上次测速：\(date.formatted(date: .abbreviated, time: .shortened))").font(.caption2).foregroundStyle(.secondary) }
-            line("实时流量", "↓ \(number(model.traffic.map { $0.downloadBytesPerSecond / 1024 }, " KiB/s"))  ↑ \(number(model.traffic.map { $0.uploadBytesPerSecond / 1024 }, " KiB/s"))")
-            if model.networkError { Text("测速或保存失败").font(.caption).foregroundStyle(.orange) }
-            else if let result = model.network, result.downloadMbps == nil || result.uploadMbps == nil {
-                Text("部分测速未完成").font(.caption).foregroundStyle(.orange)
-            }
-            Divider()
+        }
+    }
+
+    private func rate(_ title: LocalizedStringKey, icon: String, bytes: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label(title, systemImage: icon)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(bytes.map(TrafficReadings.rate) ?? "—")
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var codex: some View {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Codex").font(.headline)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Codex Token").font(.subheadline.weight(.semibold))
+                    Text("Today · UTC").font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
-                if model.codexSignedIn {
-                    Text("已登录").font(.caption).foregroundStyle(.secondary)
-                    Button(model.codexRunning ? "测速中…" : "测速") { Task { await model.benchmarkCodex() } }
-                        .disabled(model.codexRunning || model.networkRunning)
-                } else if model.codexSigningIn {
-                    Button("取消登录") { model.cancelCodexLogin() }
-                } else {
-                    Button(model.codexChecking ? "正在检查…" : "登录 ChatGPT") { model.signInToCodex() }
-                        .disabled(model.codexChecking)
-                }
+                Text(model.usage?.today.total.formatted() ?? "—")
+                    .font(.system(size: 19, weight: .semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
-            if let code = model.codexDeviceCode {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("在 OpenAI 页面输入设备码，完成后返回。").font(.caption)
-                    HStack {
-                        Text(code.userCode).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                        Button(copiedDeviceCode ? "已复制" : "复制") {
-                            let pasteboard = NSPasteboard.general
-                            pasteboard.clearContents()
-                            copiedDeviceCode = pasteboard.setString(code.userCode, forType: .string)
-                        }
-                        .accessibilityLabel(copiedDeviceCode ? "设备码已复制" : "复制设备码")
-                        Spacer()
-                        Link("打开授权页面", destination: code.verificationURL)
-                    }
-                }
-            } else if model.codexSigningIn {
-                Text("正在获取设备码…").font(.caption).foregroundStyle(.secondary)
+            .accessibilityElement(children: .combine)
+            if !model.usageImportEnabled {
+                Text("Local log import paused").font(.caption).foregroundStyle(.secondary)
+            } else if model.usageBusy {
+                Text("Updating local usage…").font(.caption).foregroundStyle(.secondary)
+            } else if model.usageError {
+                Label("Local usage refresh failed", systemImage: "exclamationmark.circle").font(.caption)
             }
-            if let error = model.codexLoginError { Text(error).font(.caption).foregroundStyle(.orange) }
-            HStack {
-                value("生成速度", number(model.codex?.tokensPerSecond, " Token/s", digits: 1))
-                value("首 Token 延迟", number(model.codex?.firstVisibleTokenMilliseconds, " ms"), trailing: true)
-            }
-            if let error = model.codexError { Text(error).font(.caption).foregroundStyle(.orange) }
-            Picker("用量范围", selection: $scope) { Text("今日").tag(0); Text("7 天").tag(1); Text("累计").tag(2) }.pickerStyle(.segmented).labelsHidden()
-            line("任务成功率", totals?.completionRate.map { String(format: "%.1f%%", $0*100) } ?? "—")
-            if let u = totals, u.unknown > 0 { Text("\(u.unknown) 个结束事件状态不明，未计入成功率").font(.caption2).foregroundStyle(.secondary) }
-            Button { expanded.toggle() } label: { HStack { Text("Token 消耗").foregroundStyle(.secondary); Spacer(); Text(totals.map { tokens($0.total) } ?? "—").monospacedDigit(); Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2) } }.buttonStyle(.plain)
-            if expanded, let u = totals { line("输入", tokens(u.input)); line("其中缓存", tokens(u.cached)); line("输出", tokens(u.output)); line("其中推理", tokens(u.reasoning)) }
-            if model.usageBusy { Text("正在读取本机用量…").font(.caption2).foregroundStyle(.secondary) }
-            if model.usageError { Text("本机日志读取失败或不存在").font(.caption2).foregroundStyle(.orange) }
-            Text("本机日志 · UTC 日界 · 部分覆盖").font(.caption2).foregroundStyle(.secondary)
-            if let l = model.usage, l.skippedRecords > 0 { Text("已跳过 \(l.skippedRecords) 条不明确或不支持的记录").font(.caption2).foregroundStyle(.secondary) }
-        }.padding(14).frame(width: 350)
-            .onChange(of: model.codexDeviceCode?.userCode) {
-                copiedDeviceCode = false
-            }
+        }
+        .padding(10)
+        .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
     }
-    func line(_ name: String, _ value: String) -> some View { HStack { Text(name).foregroundStyle(.secondary); Spacer(); Text(value).monospacedDigit() }.font(.subheadline) }
-    func value(_ name: String, _ value: String, trailing: Bool = false) -> some View {
-        VStack(alignment: trailing ? .trailing : .leading, spacing: 3) {
-            Text(name).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.subheadline).monospacedDigit()
-        }.frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
-    }
-    func metric(_ name: String, _ v: Double?, suffix: String) -> some View { HStack { Text(name).foregroundStyle(.secondary).frame(width: 36, alignment: .leading); ProgressView(value: min(100,max(0,v ?? 0)), total: 100).progressViewStyle(.linear).opacity(v == nil ? 0.25 : 1); Text(number(v, suffix)).monospacedDigit().frame(width: 48, alignment: .trailing) }.font(.subheadline) }
 }
-@MainActor final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
-    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+
+@MainActor final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let model = Model()
     private var panel: NSPopover?
+    private var panelHeightLimit: CGFloat?
+    private var usageRefresh: Task<Void, Never>?
     private var sampling: Task<Void, Never>?
+    private var localMetrics: Task<Void, Never>?
     private var statusMenuMonitor: Any?
+    private var dashboardWindow: NSWindow?
+    private var isSuspended = false
+    private var configuredInterval: Int?
+    private var preferences: Set<AnyCancellable> = []
+    private lazy var alerts = MonitorAlerts(model: model)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let button = item.button else { return }
@@ -319,77 +607,235 @@ struct Panel: View {
             return nil
         }
         model.restoreBenchmarks()
+        updateCollectors()
+        model.group.start(model)
+        alerts.start()
+        model.$foregroundInterval.combineLatest(model.$backgroundInterval, model.$backgroundSampling)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateCollectors() }
+            .store(in: &preferences)
+        button.imagePosition = .imageLeading
+        button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize(for: .small), weight: .regular)
+        model.$menuMetric.combineLatest(model.$hardware, model.$traffic)
+            .map { Self.statusTitle(metric: $0, hardware: $1, traffic: $2) }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak button] title in button?.title = title }
+            .store(in: &preferences)
+        model.group.$folder.combineLatest(model.$usageImportEnabled)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateCollectors() }
+            .store(in: &preferences)
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(suspendPanel(_:)),
                               name: NSWorkspace.screensDidSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(suspendPanel(_:)),
                               name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(suspendPanel(_:)),
+                              name: NSWorkspace.willSleepNotification, object: nil)
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(resumeCollection(_:)), name: name, object: nil)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         if let statusMenuMonitor { NSEvent.removeMonitor(statusMenuMonitor) }
+        usageRefresh?.cancel()
+        usageRefresh = nil
+        localMetrics?.cancel()
+        localMetrics = nil
         sampling?.cancel()
-        model.cancelCodexLogin()
+        model.setUsageActive(false)
+        model.group.stop()
+        model.cancelNetwork()
+        model.stopCodexWork()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     private func showStatusMenu(_ event: NSEvent, for button: NSStatusBarButton) {
         panel?.close()
         let menu = NSMenu()
-        let quit = NSMenuItem(title: "退出 Mac Monitor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        let dashboard = NSMenuItem(title: String(localized: "Open Dashboard"), action: #selector(openDashboard), keyEquivalent: "")
+        dashboard.target = self
+        menu.addItem(dashboard)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: String(localized: "Quit Mac Monitor"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
         menu.addItem(quit)
         NSMenu.popUpContextMenu(menu, with: event, for: button)
     }
 
-    @objc private func suspendPanel(_ notification: Notification) {
-        panel?.close()
+    private static func statusTitle(metric: String, hardware: Hardware?, traffic: Traffic?) -> String {
+        switch metric {
+        case "cpu": return hardware?.cpu_active_ratio.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "—"
+        case "memory":
+            guard let usage = hardware?.memory?.ram_usage, let total = hardware?.memory?.ram_total, total > 0 else { return "—" }
+            return (usage / total).formatted(.percent.precision(.fractionLength(0)))
+        case "network":
+            return traffic.map { "↓ " + ($0.downloadBytesPerSecond / 1024).formatted(.number.precision(.fractionLength(0))) + " KiB/s" } ?? "—"
+        default: return ""
+        }
     }
 
-    @objc private func togglePanel() {
-        if let panel {
-            panel.performClose(nil)
-            return
+    @objc private func suspendPanel(_ notification: Notification) {
+        isSuspended = true
+        panel?.close()
+        model.group.suspend(true, model: model)
+        updateCollectors()
+    }
+
+    @objc private func resumeCollection(_ notification: Notification) {
+        guard CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+        isSuspended = false
+        model.group.suspend(false, model: model)
+        updateCollectors()
+    }
+
+    @objc private func openDashboard() {
+        if dashboardWindow == nil {
+            let host = NSHostingController(rootView: Dashboard(model: model, group: model.group))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 660),
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                  backing: .buffered, defer: false)
+            window.contentViewController = host
+            window.setContentSize(NSSize(width: 920, height: 660))
+            window.minSize = NSSize(width: 695, height: 490)
+            window.title = "Mac Monitor"
+            window.isReleasedWhenClosed = false
+            window.delegate = self
+            if !window.setFrameUsingName("MacMonitorDashboard") { window.center() }
+            window.setFrameAutosaveName("MacMonitorDashboard")
+            dashboardWindow = window
         }
-        guard let button = item.button, CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
-        let panel = NSPopover()
-        panel.behavior = .transient
-        panel.delegate = self
-        let host = NSHostingController(rootView: Panel(model: model))
-        host.sizingOptions = [.preferredContentSize]
-        panel.contentViewController = host
-        panel.contentSize = host.view.fittingSize
-        self.panel = panel
         NSApp.activate(ignoringOtherApps: true)
-        panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        model.restoreBenchmarks()
-        Task { await model.refreshUsage() }
-        Task { await model.refreshCodexAccount() }
-        sampling = Task {
+        dashboardWindow?.makeKeyAndOrderFront(nil)
+        panel?.close()
+        updateCollectors()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === dashboardWindow {
+            dashboardWindow = nil
+        }
+        updateCollectors()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) { updateCollectors() }
+    func windowDidDeminiaturize(_ notification: Notification) { updateCollectors() }
+
+    private func updateCollectors() {
+        let foreground = panel?.isShown == true || dashboardWindow.map { $0.isVisible && !$0.isMiniaturized } == true
+        let usageEnabled = !isSuspended && model.usageImportEnabled
+        model.setUsageActive(usageEnabled && (foreground || model.group.folder != nil))
+        if usageEnabled && foreground {
+            if usageRefresh == nil {
+                usageRefresh = Task { [weak self] in
+                    while !Task.isCancelled {
+                        await self?.model.refreshUsage()
+                        try? await Task.sleep(for: .seconds(30))
+                    }
+                }
+            }
+        } else {
+            usageRefresh?.cancel()
+            usageRefresh = nil
+        }
+
+        let interval: Int? = isSuspended ? nil : (foreground ? min(10, max(1, model.foregroundInterval)) :
+                           (model.backgroundSampling ? min(120, max(15, model.backgroundInterval)) : nil))
+        guard interval != configuredInterval else { return }
+        configuredInterval = interval
+        sampling?.cancel()
+        localMetrics?.cancel()
+        sampling = nil
+        localMetrics = nil
+        model.stopSampling()
+        model.collecting = interval != nil
+        guard let interval else { return }
+        sampling = Task { [weak model] in await model?.sampleHardware(interval: interval) }
+        localMetrics = Task { [weak model] in
             while !Task.isCancelled {
-                await model.refreshHardware()
-                try? await Task.sleep(for: .milliseconds(350))
+                model?.refreshLocalMetrics()
+                try? await Task.sleep(for: .seconds(interval))
             }
         }
     }
 
-    func popoverDidClose(_ notification: Notification) {
-        sampling?.cancel()
-        sampling = nil
-        panel?.contentViewController = nil
-        panel = nil
-        model.stopSampling()
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(1)) {
-            malloc_zone_pressure_relief(nil, 0)
+    @objc private func togglePanel() {
+        if let panel, panel.isShown {
+            panel.performClose(nil)
+            return
         }
+        guard let button = item.button, CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+        let panel = self.panel ?? NSPopover()
+        panel.behavior = .transient
+        panel.delegate = self
+        let limit = max(300, (button.window?.screen?.visibleFrame.height ?? 800) - 40)
+        if panelHeightLimit != limit {
+            // Reuse the SwiftUI host when reopening the status popover on the same display.
+            let dashboard: () -> Void = { [weak self] in self?.openDashboard() }
+            let host = NSHostingController(rootView: ViewThatFits(in: .vertical) {
+                Panel(model: model, dashboard: dashboard)
+                ScrollView { Panel(model: model, dashboard: dashboard) }.frame(height: limit)
+            }.frame(width: Panel.width).frame(maxHeight: limit))
+            host.sizingOptions = [.preferredContentSize]
+            panel.contentViewController = host
+            panel.contentSize = host.view.fittingSize
+            panelHeightLimit = limit
+        }
+        self.panel = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        updateCollectors()
     }
+
+    func popoverDidClose(_ notification: Notification) {
+        updateCollectors()
+    }
+
 }
 
 @main struct MacMonitorApp {
     @MainActor static func main() {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--check-codex-quota"]) {
+            do {
+                let quota = try CodexQuota().readQuota()
+                print("Codex App Server returned \(quota.buckets.count) quota buckets.")
+            } catch CodexBenchmarkError.cliUnavailable {
+                print("Official Codex CLI unavailable."); exit(EXIT_FAILURE)
+            } catch CodexBenchmarkError.subscriptionRequired {
+                print("Mac Monitor requires its own ChatGPT sign-in."); exit(EXIT_FAILURE)
+            } catch CodexBenchmarkError.unsafeConfiguration {
+                print("Codex profile isolation check failed."); exit(EXIT_FAILURE)
+            } catch {
+                print("Codex App Server quota query failed."); exit(EXIT_FAILURE)
+            }
+            return
+        }
         if CommandLine.arguments.dropFirst().elementsEqual(["--import-usage"]) {
             do {
                 let summary = try LocalStore.refreshUsage()
                 try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(summary))
+            } catch {
+                exit(EXIT_FAILURE)
+            }
+            return
+        }
+        if CommandLine.arguments.dropFirst().elementsEqual(["--import-usage-delta"]) {
+            do {
+                // At most 512 paths, each at most 1023 UTF-8 bytes on macOS.
+                let maximumInputBytes = 2 * 1024 * 1024
+                var input = Data()
+                while let chunk = try FileHandle.standardInput.read(upToCount: 32 * 1024), !chunk.isEmpty {
+                    guard input.count + chunk.count <= maximumInputBytes else {
+                        throw CocoaError(.fileReadTooLarge)
+                    }
+                    input.append(chunk)
+                }
+                let paths = try JSONDecoder().decode([String].self, from: input)
+                let result = try LocalStore.refreshUsage(changedRollouts: paths)
+                try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(result))
             } catch {
                 exit(EXIT_FAILURE)
             }

@@ -8,6 +8,8 @@ public struct CodexResult: Codable, Sendable {
     public let firstVisibleTokenMilliseconds: Double
     public let visibleOutputTokens: Int
     public let totalModelTokens: Int?
+    public let model: String?
+    public let durationSeconds: Double?
 }
 
 public enum CodexBenchmarkError: Error {
@@ -28,7 +30,17 @@ public enum CodexBenchmark {
     ]
 
     public static func isSignedIn() throws -> Bool {
-        try withServer(timeout: 12) { Self.isChatGPTAccount(try $0.call("account/read", id: 3, params: ["refreshToken": false])) }
+        try checkAccount(cancellation: nil)
+    }
+
+    public static func checkAccountCancellable() async throws -> Bool {
+        try await ProcessCancellation.perform { try checkAccount(cancellation: $0) }
+    }
+
+    private static func checkAccount(cancellation: ProcessCancellation?) throws -> Bool {
+        try withServer(timeout: 12, cancellation: cancellation) {
+            Self.isChatGPTAccount(try $0.call("account/read", id: 3, params: ["refreshToken": false]))
+        }
     }
 
     public static func signIn(onCode: @escaping @MainActor @Sendable (CodexDeviceCode) -> Void) async throws {
@@ -188,6 +200,12 @@ public enum CodexBenchmark {
         try withServer(timeout: 65, runBenchmark)
     }
 
+    public static func runCancellable() async throws -> CodexResult {
+        try await ProcessCancellation.perform {
+            try withServer(timeout: 65, cancellation: $0, runBenchmark)
+        }
+    }
+
     private static func runBenchmark(_ rpc: RPC) throws -> CodexResult {
         let account = try rpc.call("account/read", id: 3, params: ["refreshToken": false])
         guard isChatGPTAccount(account) else { throw CodexBenchmarkError.subscriptionRequired }
@@ -244,7 +262,9 @@ public enum CodexBenchmark {
                 }
                 return CodexResult(date: Date(), tokensPerSecond: Double(visibleTokens) / (last - first),
                                    firstVisibleTokenMilliseconds: (first - started) * 1000,
-                                   visibleOutputTokens: visibleTokens, totalModelTokens: totalModelTokens)
+                                   visibleOutputTokens: visibleTokens, totalModelTokens: totalModelTokens,
+                                   model: start["model"] as? String,
+                                   durationSeconds: ProcessInfo.processInfo.systemUptime - started)
             default: break
             }
         }
@@ -299,6 +319,61 @@ private final class RPC {
             let chunk = output.availableData
             guard !chunk.isEmpty else { return nil }
             pending.append(chunk)
+        }
+    }
+}
+#endif
+
+#if os(macOS)
+public struct CodexQuota: QuotaProvider {
+    public init() {}
+    public func readQuota() throws -> SubscriptionQuota { try CodexBenchmark.quota() }
+
+    public func readQuotaCancellable() async throws -> SubscriptionQuota {
+        try await ProcessCancellation.perform { try CodexBenchmark.quota(cancellation: $0) }
+    }
+
+    static func parse(_ response: [String: Any], accountPlan: String? = nil,
+                      now: Date = Date()) throws -> SubscriptionQuota {
+        let mapped = response["rateLimitsByLimitId"] as? [String: Any]
+        let legacy = response["rateLimits"] as? [String: Any]
+        let active = mapped.flatMap { $0.isEmpty ? nil : $0 } ?? legacy.map {
+            [($0["limitId"] as? String ?? "codex"): $0]
+        } ?? [:]
+
+        func label(_ value: Any?) -> String? {
+            guard let value = value as? String, !value.isEmpty, value.utf8.count <= 160,
+                  !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+            return value
+        }
+
+        let buckets = active.keys.sorted().compactMap { id -> QuotaBucket? in
+            guard label(id) != nil, let limits = active[id] as? [String: Any] else { return nil }
+            let windows = ["primary", "secondary"].compactMap { key -> QuotaWindow? in
+                guard let value = limits[key] as? [String: Any],
+                      let data = try? JSONSerialization.data(withJSONObject: value),
+                      var window = try? JSONDecoder().decode(QuotaWindow.self, from: data),
+                      window.usedPercent.isFinite, window.usedPercent >= 0,
+                      (window.windowDurationMins ?? 1) > 0 else { return nil }
+                window.id = key
+                return window
+            }
+            guard !windows.isEmpty else { return nil }
+            return QuotaBucket(id: id, label: label(limits["limitName"]), plan: label(limits["planType"]), windows: windows)
+        }
+        guard !buckets.isEmpty else { throw CodexBenchmarkError.incomplete }
+        return SubscriptionQuota(plan: label(accountPlan) ?? label(legacy?["planType"]) ?? buckets.first(where: { $0.id == "codex" })?.plan,
+                                 fetchedAt: now, buckets: buckets)
+    }
+}
+
+extension CodexBenchmark {
+    fileprivate static func quota(cancellation: ProcessCancellation? = nil) throws -> SubscriptionQuota {
+        try withServer(timeout: 18, cancellation: cancellation) { rpc in
+            let account = try rpc.call("account/read", id: 3, params: ["refreshToken": false])
+            guard isChatGPTAccount(account) else { throw CodexBenchmarkError.subscriptionRequired }
+            let result = try rpc.call("account/rateLimits/read", id: 4, params: ["excludeResetCreditDetails": true])
+            return try CodexQuota.parse(result, accountPlan: (account["account"] as? Object)?["planType"] as? String)
         }
     }
 }
