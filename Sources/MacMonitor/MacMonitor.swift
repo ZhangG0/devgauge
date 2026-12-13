@@ -665,6 +665,8 @@ struct Panel: View {
     private let model = Model()
     private var panel: NSPopover?
     private var panelHeightLimit: CGFloat?
+    private var panelLocalEvents: Any?
+    private var panelGlobalClicks: Any?
     private var usageRefresh: Task<Void, Never>?
     private var sampling: Task<Void, Never>?
     private var localMetrics: Task<Void, Never>?
@@ -729,7 +731,12 @@ struct Panel: View {
         resumeCollection(notification)
     }
 
+    func applicationDidResignActive(_ notification: Notification) {
+        panel?.close()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        stopPanelDismissal()
         wakeCheck?.cancel()
         if let statusMenuMonitor { NSEvent.removeMonitor(statusMenuMonitor) }
         usageRefresh?.cancel()
@@ -920,11 +927,51 @@ struct Panel: View {
         self.panel = panel
         NSApp.activate(ignoringOtherApps: true)
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if panel.isShown { startPanelDismissal(panel, anchor: button) }
         updateCollectors()
         Task { [weak model] in await model?.refreshQuotaIfNeeded() }
     }
 
+    private func startPanelDismissal(_ panel: NSPopover, anchor: NSStatusBarButton) {
+        stopPanelDismissal()
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        panelLocalEvents = NSEvent.addLocalMonitorForEvents(matching: [clicks, .keyDown]) { [weak panel, weak anchor] event in
+            guard let panel, panel.isShown else { return event }
+            if event.type == .keyDown {
+                guard event.keyCode == 53 else { return event }
+                panel.close()
+                return nil
+            }
+            if let anchor, let window = anchor.window, event.window === window,
+               anchor.bounds.contains(anchor.convert(event.locationInWindow, from: nil)) {
+                return event
+            }
+            if let contentWindow = panel.contentViewController?.view.window {
+                var clickedWindow = event.window
+                while let window = clickedWindow {
+                    if window === contentWindow { return event }
+                    clickedWindow = window.parent
+                }
+            }
+            panel.close()
+            return event
+        }
+        // Cross-application clicks don't pass through this application's local event monitor.
+        panelGlobalClicks = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak panel] _ in
+            if panel?.isShown == true { panel?.close() }
+        }
+    }
+
+    private func stopPanelDismissal() {
+        if let panelLocalEvents { NSEvent.removeMonitor(panelLocalEvents) }
+        if let panelGlobalClicks { NSEvent.removeMonitor(panelGlobalClicks) }
+        panelLocalEvents = nil
+        panelGlobalClicks = nil
+    }
+
     func popoverDidClose(_ notification: Notification) {
+        guard panel?.isShown != true else { return }
+        stopPanelDismissal()
         updateCollectors()
     }
 
