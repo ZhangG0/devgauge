@@ -35,17 +35,16 @@ struct Dashboard: View {
 
     @ObservedObject var model: Model
     @ObservedObject var group: DeviceGroup
-    @State private var page: Page? = .overview
 
     var body: some View {
         NavigationSplitView {
-            List(selection: $page) {
+            List(selection: $model.dashboardPage) {
                 ForEach(Page.allCases) { page in
                     Label(page.title, systemImage: page.icon).tag(page)
                 }
             }.listStyle(.sidebar).navigationSplitViewColumnWidth(min: 150, ideal: 175)
         } detail: {
-            let current = page ?? .overview
+            let current = model.dashboardPage ?? .overview
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     Text(current.title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
@@ -94,7 +93,7 @@ struct Dashboard: View {
                     .font(.headline)
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button("Open Devices") { page = .devices }
+                Button("Open Devices") { model.dashboardPage = .devices }
             }
             if peers.isEmpty {
                 Text("Waiting for device snapshots…")
@@ -163,19 +162,19 @@ struct Dashboard: View {
             VStack(alignment: .leading, spacing: 9) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Today · UTC").font(.caption).foregroundStyle(.secondary)
-                    Text(model.usage?.today.total.formatted() ?? "—")
+                    TokenCountText(value: model.usage?.today.total)
                         .font(.title.weight(.semibold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.72)
                 }
                 .accessibilityElement(children: .combine)
                 Divider()
-                LabeledContent("Last 7 days", value: model.usage?.week.total.formatted() ?? "—")
+                LabeledContent { TokenCountText(value: model.usage?.week.total) } label: { Text("Last 7 days") }
                 if let daily = model.usage?.daily, !daily.isEmpty {
-                    LabeledContent("Last 30 days", value: daily.reduce(0, +).formatted())
+                    LabeledContent { TokenCountText(value: daily.reduce(0, +)) } label: { Text("Last 30 days") }
                     recentUsageChart(daily)
                 }
-                LabeledContent("All recorded usage", value: model.usage?.all.total.formatted() ?? "—")
+                LabeledContent { TokenCountText(value: model.usage?.all.total) } label: { Text("All recorded usage") }
                 if let updated = model.usageUpdated {
                     LabeledContent { Text(updated, style: .relative) } label: { Text("Last refresh") }
                         .font(.caption)
@@ -196,6 +195,25 @@ struct Dashboard: View {
         .accessibilityHidden(true)
     }
 
+}
+
+struct TokenCountText: View {
+    @Environment(\.locale) private var locale
+    let value: Int64?
+
+    var body: some View {
+        if let value {
+            let exact = value.formatted(.number.locale(locale))
+            let compact = value >= 10_000
+                ? value.formatted(.number.notation(.compactName).precision(.significantDigits(1...3)).locale(locale))
+                : exact
+            Text(compact)
+                .help(exact)
+                .accessibilityLabel(exact)
+        } else {
+            Text("—")
+        }
+    }
 }
 
 private struct OverviewCard<Content: View>: View {

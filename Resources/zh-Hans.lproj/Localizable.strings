@@ -237,3 +237,11 @@
 "Snapshot day · UTC" = "快照当日 · UTC";
 "Last hardware sample %@" = "最近硬件采样 %@前";
 "Codex Token" = "Codex Token";
+
+"AI Details" = "AI 详情";
+"Today’s Token · UTC" = "今日 Token · UTC";
+"Last AI speed test" = "最近 AI 测速";
+"No speed test yet" = "暂无测速";
+"Remaining quota" = "剩余额度";
+"Check in AI Performance" = "在 AI 性能页查询";
+"View quota details" = "查看额度详情";

@@ -7,6 +7,7 @@ import MonitorCore
 
 @MainActor final class Model: ObservableObject {
     let group = DeviceGroup()
+    @Published var dashboardPage: Dashboard.Page? = .overview
     private var usageDay: String?
     var currentUsage: UsageSummary? {
         guard usageImportEnabled, !usageError, usageDay == Ledger.day(Date()), let lastUsageRefresh,
@@ -51,6 +52,7 @@ import MonitorCore
     private var codexAccountTask: Task<Bool, Error>?
     private var codexBenchmarkTask: Task<CodexResult, Error>?
     private var codexQuotaTask: Task<SubscriptionQuota, Error>?
+    private var lastQuotaAttempt: ContinuousClock.Instant?
     @Published private(set) var codexHistory: [CodexResult] = []
     @Published private(set) var failedCodexAttempts: [Date] = []
     @Published var usage: UsageSummary?
@@ -206,8 +208,14 @@ import MonitorCore
     }
     func cancelNetwork() { networkTask?.cancel() }
 
+    func refreshQuotaIfNeeded() async {
+        if let lastQuotaAttempt, lastQuotaAttempt.duration(to: .now) < .seconds(60) { return }
+        await refreshQuota()
+    }
+
     func refreshQuota() async {
-        guard !quotaBusy, !codexRunning, !codexChecking, !codexSigningIn else { return }
+        guard !Task.isCancelled, !quotaBusy, !codexRunning, !codexChecking, !codexSigningIn else { return }
+        lastQuotaAttempt = .now
         quotaBusy = true
         quotaError = false
         let job = Task { try await CodexQuota().readQuotaCancellable() }
@@ -221,6 +229,10 @@ import MonitorCore
             codexSignedIn = true
         } catch is CancellationError {
             return
+        } catch CodexBenchmarkError.subscriptionRequired {
+            quota = nil
+            quotaError = true
+            codexSignedIn = false
         } catch {
             quotaError = true
         }
@@ -265,6 +277,9 @@ import MonitorCore
     func signInToCodex() {
         guard codexLogin == nil, !codexChecking, !codexRunning, !quotaBusy else { return }
         codexSigningIn = true
+        quota = nil
+        quotaError = false
+        lastQuotaAttempt = nil
         codexLoginError = nil
         codexError = nil
         codexLogin = Task { [weak self] in
@@ -441,13 +456,14 @@ struct Panel: View {
 
     @ObservedObject var model: Model
     var dashboard: () -> Void
+    var codexDetails: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             header
+            codex
             system
             traffic
-            codex
         }
         .padding(16)
         .frame(width: Self.width)
@@ -554,30 +570,94 @@ struct Panel: View {
     }
 
     private var codex: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Codex Token").font(.subheadline.weight(.semibold))
-                    Text("Today · UTC").font(.caption).foregroundStyle(.secondary)
-                }
+                Label("Codex", systemImage: "waveform.path.ecg")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
-                Text(model.usage?.today.total.formatted() ?? "—")
-                    .font(.system(size: 19, weight: .semibold).monospacedDigit())
+                Button("AI Details", action: codexDetails)
+                    .controlSize(.mini)
+            }
+            HStack {
+                Text("Today’s Token · UTC")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                TokenCountText(value: model.currentUsage?.today.total)
+                    .font(.title2.weight(.semibold).monospacedDigit())
                     .lineLimit(1)
-                    .minimumScaleFactor(0.75)
             }
             .accessibilityElement(children: .combine)
+            Divider()
+            HStack(alignment: .top, spacing: 12) {
+                speedSummary
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                quotaSummary
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if !model.usageImportEnabled {
                 Text("Local log import paused").font(.caption).foregroundStyle(.secondary)
-            } else if model.usageBusy {
-                Text("Updating local usage…").font(.caption).foregroundStyle(.secondary)
             } else if model.usageError {
                 Label("Local usage refresh failed", systemImage: "exclamationmark.circle").font(.caption)
+            } else if model.usageBusy && model.currentUsage == nil {
+                Text("Updating local usage…").font(.caption).foregroundStyle(.secondary)
             }
         }
-        .padding(10)
+        .padding(11)
         .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
     }
+
+    private var speedSummary: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label("Last AI speed test", systemImage: "bolt")
+                .font(.caption).foregroundStyle(.secondary)
+            if let sample = model.codex, sample.tokensPerSecond.isFinite, sample.tokensPerSecond >= 0 {
+                Text(sample.tokensPerSecond.formatted(.number.precision(.fractionLength(1))) + " Token/s")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                Text(sample.date, format: .dateTime.month().day().hour().minute())
+                    .font(.caption2).foregroundStyle(.secondary)
+            } else {
+                Text("No speed test yet").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var quotaSummary: some View {
+        let buckets = model.quota?.buckets ?? []
+        let bucket = buckets.first { $0.id == "codex" } ?? (buckets.count == 1 ? buckets.first : nil)
+        let windows = bucket?.windows.filter { $0.reset.map { $0 > Date() } ?? true } ?? []
+        return VStack(alignment: .leading, spacing: 3) {
+            Label("Remaining quota", systemImage: "gauge.with.dots.needle.33percent")
+                .font(.caption).foregroundStyle(.secondary)
+            if !windows.isEmpty {
+                ForEach(windows) { window in
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text((window.remaining / 100).formatted(.percent.precision(.fractionLength(0...1))))
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                        Text(quotaWindowDuration(window.windowDurationMins))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                if model.quotaError {
+                    Text("Last known").font(.caption2).foregroundStyle(.secondary)
+                } else if let fetched = model.quota?.fetchedAt {
+                    Text(fetched, format: .dateTime.month().day().hour().minute())
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            } else if model.quotaBusy {
+                Text("Checking…").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button(action: codexDetails) {
+                    Text(model.quotaError ? "Check in AI Performance" : "View quota details")
+                        .font(.caption)
+                }
+                .buttonStyle(.link)
+            }
+        }
+    }
+
 }
 
 @MainActor final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
@@ -824,9 +904,13 @@ struct Panel: View {
         if panelHeightLimit != limit {
             // Reuse the SwiftUI host when reopening the status popover on the same display.
             let dashboard: () -> Void = { [weak self] in self?.openDashboard() }
+            let codexDetails: () -> Void = { [weak self] in
+                self?.model.dashboardPage = .performance
+                self?.openDashboard()
+            }
             let host = NSHostingController(rootView: ViewThatFits(in: .vertical) {
-                Panel(model: model, dashboard: dashboard)
-                ScrollView { Panel(model: model, dashboard: dashboard) }.frame(height: limit)
+                Panel(model: model, dashboard: dashboard, codexDetails: codexDetails)
+                ScrollView { Panel(model: model, dashboard: dashboard, codexDetails: codexDetails) }.frame(height: limit)
             }.frame(width: Panel.width).frame(maxHeight: limit))
             host.sizingOptions = [.preferredContentSize]
             panel.contentViewController = host
@@ -837,6 +921,7 @@ struct Panel: View {
         NSApp.activate(ignoringOtherApps: true)
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         updateCollectors()
+        Task { [weak model] in await model?.refreshQuotaIfNeeded() }
     }
 
     func popoverDidClose(_ notification: Notification) {

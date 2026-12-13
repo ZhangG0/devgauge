@@ -125,7 +125,10 @@ struct CodexPerformance: View {
             Text("This sends one synthetic prompt and may consume subscription quota.")
         }
         .onChange(of: model.codexDeviceCode?.userCode) { copiedDeviceCode = false }
-        .task { await model.refreshCodexAccount() }
+        .task {
+            if !model.codexSignedIn { await model.refreshCodexAccount() }
+            if model.codexSignedIn { await model.refreshQuotaIfNeeded() }
+        }
     }
 
     private func percentile(_ sorted: [Double], _ fraction: Double) -> String {

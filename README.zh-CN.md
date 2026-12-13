@@ -33,7 +33,7 @@ open .build/MacMonitor.app
 
 需要位于 Homebrew 标准路径中的官方 Codex CLI，或 `/Applications` 中的 ChatGPT 桌面版。进入 **AI Performance** 发起 ChatGPT 登录，在官方授权页输入设备码。Mac Monitor 使用独立的 Codex 配置目录，凭证由 Codex 和系统钥匙串管理。
 
-点击查询额度，应用通过 Codex App Server 的 `account/rateLimits/read` 读取当前账号状态，不发起模型对话。页面根据服务端返回展示计划、额度桶、窗口、已用和剩余比例、重置时间以及最近一次成功查询时间。额度仅在本机内存展示。Token 账本记录本机日志用量。 [Codex App Server 文档](https://learn.chatgpt.com/docs/app-server)
+打开菜单栏弹窗或 AI 性能页时会自动查询 Codex 剩余额度，两个界面短时间内共用查询结果。也可点击「查询剩余额度」即时查询。应用通过 Codex App Server 的 `account/rateLimits/read` 读取当前账号状态，查询不消耗生成用的 Token。页面根据服务端返回展示计划、额度桶、窗口、已用和剩余比例、重置时间以及最近一次成功查询时间。额度仅在本机内存展示。Token 账本记录本机日志用量。 [Codex App Server 文档](https://learn.chatgpt.com/docs/app-server)
 
 手动测速在临时 Codex 会话里提交一条固定的合成提示词，可能消耗订阅额度。可查看首 Token 延迟（TTFT）、估算可见输出速度（Token/s）和端到端耗时。对比时优先选同一模型的近期样本，并参考独立的网络测速结果。
 

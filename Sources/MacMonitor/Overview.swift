@@ -629,19 +629,11 @@ struct SubscriptionQuotaRows: View {
 private struct QuotaWindowCard: View {
     let window: QuotaWindow
 
-    private var duration: String {
-        guard let minutes = window.windowDurationMins else { return String(localized: "Window") }
-        let formatter = DateComponentsFormatter()
-        formatter.allowedUnits = [.day, .hour, .minute]
-        formatter.unitsStyle = .short
-        return formatter.string(from: Double(minutes) * 60) ?? String(localized: "Window")
-    }
-
     var body: some View {
         let used = (window.usedPercent / 100).formatted(.percent.precision(.fractionLength(0...1)))
         let left = (window.remaining / 100).formatted(.percent.precision(.fractionLength(0...1)))
         VStack(alignment: .leading, spacing: 8) {
-            Text(duration)
+            Text(quotaWindowDuration(window.windowDurationMins))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
             HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -680,5 +672,12 @@ private struct QuotaWindowCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
     }
+}
+func quotaWindowDuration(_ minutes: Int?) -> String {
+    guard let minutes else { return String(localized: "Window") }
+    let formatter = DateComponentsFormatter()
+    formatter.allowedUnits = [.day, .hour, .minute]
+    formatter.unitsStyle = .short
+    return formatter.string(from: Double(minutes) * 60) ?? String(localized: "Window")
 }
 #endif
