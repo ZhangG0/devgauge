@@ -568,8 +568,59 @@ struct QuotaView: View {
 struct SubscriptionQuotaRows: View {
     let overview: SubscriptionQuota
 
-    private func duration(_ minutes: Int?) -> String {
-        guard let minutes else { return String(localized: "Window") }
+    private var planName: String? {
+        overview.plan.map { $0.lowercased() == "prolite" ? "Pro Lite" : $0 }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { metadata }
+                VStack(alignment: .leading, spacing: 3) { metadata }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            ForEach(overview.buckets) { bucket in
+                VStack(alignment: .leading, spacing: 8) {
+                    if overview.buckets.count > 1 || bucket.label != nil {
+                        Text(bucket.label ?? bucket.id)
+                            .font(.subheadline.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    if bucket.windows.isEmpty {
+                        Label("Unlimited", systemImage: "infinity")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+                    } else if bucket.windows.count == 1, let window = bucket.windows.first {
+                        QuotaWindowCard(window: window)
+                    } else {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: 2),
+                                  spacing: 10) {
+                            ForEach(bucket.windows) { window in
+                                QuotaWindowCard(window: window)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var metadata: some View {
+        if let planName { Text("Plan: \(planName)") }
+        let checked = overview.fetchedAt.formatted(.dateTime.month().day().hour().minute())
+        Text("Last checked \(checked)")
+    }
+}
+
+private struct QuotaWindowCard: View {
+    let window: QuotaWindow
+
+    private var duration: String {
+        guard let minutes = window.windowDurationMins else { return String(localized: "Window") }
         let formatter = DateComponentsFormatter()
         formatter.allowedUnits = [.day, .hour, .minute]
         formatter.unitsStyle = .short
@@ -577,36 +628,47 @@ struct SubscriptionQuotaRows: View {
     }
 
     var body: some View {
+        let used = (window.usedPercent / 100).formatted(.percent.precision(.fractionLength(0...1)))
+        let left = (window.remaining / 100).formatted(.percent.precision(.fractionLength(0...1)))
         VStack(alignment: .leading, spacing: 8) {
-            if let plan = overview.plan { Text("Plan: \(plan)") }
-            Text("Last checked \(overview.fetchedAt, format: .dateTime.month().day().hour().minute())")
+            Text(duration)
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            ForEach(overview.buckets) { bucket in
-                if bucket.windows.isEmpty {
-                    LabeledContent(bucket.label ?? bucket.id) { Text("Unlimited") }
-                } else {
-                    Text(bucket.label ?? bucket.id).fontWeight(.medium)
-                    ForEach(bucket.windows) { window in
-                        LabeledContent {
-                            VStack(alignment: .trailing) {
-                                let used = (window.usedPercent / 100).formatted(.percent.precision(.fractionLength(0...1)))
-                                let left = (window.remaining / 100).formatted(.percent.precision(.fractionLength(0...1)))
-                                Text("\(used) used · \(left) remaining").monospacedDigit()
-                                if let reset = window.reset {
-                                    Text(reset, format: .dateTime.month().day().hour().minute())
-                                        .foregroundStyle(.secondary)
-                                    TimelineView(.periodic(from: .now, by: 60)) { timeline in
-                                        if reset > timeline.date {
-                                            Text("Resets \(reset, style: .relative)").foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
-                            }
-                        } label: { Text(duration(window.windowDurationMins)) }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(left).font(.title2.weight(.semibold)).monospacedDigit()
+                Text("Remaining").font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 2)
+                Text("Used \(used)").font(.caption).foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.18))
+                    Capsule().fill(Color.accentColor)
+                        .frame(width: geometry.size.width * min(1, max(0, window.remaining / 100)))
+                }
+            }
+            .frame(height: 5)
+            .accessibilityHidden(true)
+            if let reset = window.reset {
+                let resetTime = reset.formatted(.dateTime.month().day().hour().minute())
+                TimelineView(.periodic(from: .now, by: 60)) { timeline in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label { Text("Resets at \(resetTime)") } icon: { Image(systemName: "clock") }
+                        if reset > timeline.date {
+                            let formatter = RelativeDateTimeFormatter()
+                            let remaining = formatter.localizedString(for: reset, relativeTo: timeline.date)
+                            Text("Resets \(remaining)")
+                        }
                     }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
             }
         }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
     }
 }
 #endif

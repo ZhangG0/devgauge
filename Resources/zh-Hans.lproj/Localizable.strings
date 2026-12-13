@@ -70,7 +70,11 @@
 "Check Remaining Quota" = "查询剩余额度";
 "Could not check remaining quota. Check sign-in and retry." = "无法查询剩余额度，请检查登录状态后重试。";
 "Plan: %@" = "订阅计划 %@";
-"%@ used · %@ remaining" = "已用 %@ · 剩余 %@";
+"Last checked %@" = "上次查询 %@";
+"Remaining" = "剩余";
+"Used %@" = "已用 %@";
+"Resets at %@" = "%@ 重置";
+"Resets %@" = "%@重置";
 "Window" = "额度窗口";
 "Refresh" = "刷新";
 "Stop Sharing…" = "停止共享…";
