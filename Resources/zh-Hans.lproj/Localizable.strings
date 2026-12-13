@@ -230,3 +230,10 @@
 "Verified %@ ago" = "%@前验证";
 "Waiting for verified receipts…" = "正在等待已验证的收据…";
 "Enable on each Mac to count copied Codex requests once." = "在各台 Mac 上启用后，复制的 Codex 请求只计一次。";
+
+"Other Macs" = "其他 Mac";
+"Open Devices" = "打开设备页";
+"Last bandwidth test" = "上次带宽测试";
+"Snapshot day · UTC" = "快照当日 · UTC";
+"Last hardware sample %@" = "最近硬件采样 %@前";
+"Codex Token" = "Codex Token";

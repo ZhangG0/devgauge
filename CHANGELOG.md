@@ -5,6 +5,7 @@
 ### Dashboard and device monitoring
 
 - Added a separate Dashboard for overview, devices, AI usage, AI performance, network and settings.
+- Show synchronized Macs on Overview and add local reading freshness, recent speed test results and a 30-day usage trend.
 - Make remaining quota easier to scan and localize query and reset times.
 - Make the Dashboard overview responsive, use a single UTC reporting day, and clarify that quota checks read remaining quota.
 - Add a Finder app icon and group the menu bar popover into hardware, traffic and daily Codex usage.

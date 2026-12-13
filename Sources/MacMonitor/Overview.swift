@@ -485,16 +485,7 @@ struct DevicesView: View {
             HStack {
                 Text(String(device.id.uuidString.prefix(8))).monospaced()
                 if let type = device.deviceType { Text(type) }
-                switch device.status(at: now) {
-                case .current:
-                    if peer.lastKnown { Label("Last known", systemImage: "clock") }
-                    else { Label("Online", systemImage: "checkmark.circle") }
-                case .stale: Label("Stale", systemImage: "clock")
-                case .offline: Label("Offline", systemImage: "minus.circle")
-                }
-                if peer.lastKnown && device.status(at: now) != .current {
-                    Text("Last known")
-                }
+                DevicePeerStatus(peer: peer, now: now)
                 Text(device.date, style: .relative)
             }.font(.caption).foregroundStyle(.secondary)
             if let state = device.codexCollection {
@@ -542,6 +533,25 @@ struct DevicesView: View {
     }
     private func traffic(_ value: Double) -> String {
         "\((value / 1024).formatted(.number.precision(.fractionLength(0)))) KiB/s"
+    }
+}
+
+struct DevicePeerStatus: View {
+    let peer: DevicePeer
+    let now: Date
+
+    var body: some View {
+        let status = peer.snapshot.status(at: now)
+        switch status {
+        case .current:
+            if peer.lastKnown { Label("Last known", systemImage: "clock") }
+            else { Label("Online", systemImage: "checkmark.circle") }
+        case .stale:
+            Label("Stale", systemImage: "clock")
+        case .offline:
+            Label("Offline", systemImage: "minus.circle")
+        }
+        if peer.lastKnown && status != .current { Text("Last known") }
     }
 }
 

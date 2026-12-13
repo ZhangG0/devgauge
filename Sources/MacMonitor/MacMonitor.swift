@@ -17,7 +17,7 @@ import MonitorCore
     @Published var traffic: Traffic?
     private var trafficSampler = TrafficSampler()
     @Published var disk: String = "—"
-    private var sampledAt: Date?
+    private(set) var sampledAt: Date?
     @Published var collecting = false
     private var diskFree: Int64?
     private var diskCapacity: Int64?

@@ -79,8 +79,36 @@ struct Dashboard: View {
                     usageSummary
                 }
             }
+            if group.folder != nil {
+                peerOverview
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var peerOverview: some View {
+        let peers = group.devices.filter { $0.id != group.id && !group.hidden.contains($0.id) }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Other Macs", systemImage: "desktopcomputer")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Open Devices") { page = .devices }
+            }
+            if peers.isEmpty {
+                Text("Waiting for device snapshots…")
+                    .foregroundStyle(.secondary)
+            } else {
+                TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 255), spacing: 12, alignment: .top)], spacing: 12) {
+                        ForEach(peers) { peer in
+                            PeerOverviewCard(peer: peer, now: timeline.date)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private var trafficSummary: some View {
@@ -89,7 +117,31 @@ struct Dashboard: View {
                 transfer("Download", icon: "arrow.down", bytes: model.traffic?.downloadBytesPerSecond)
                 transfer("Upload", icon: "arrow.up", bytes: model.traffic?.uploadBytesPerSecond)
             }
+            if let test = model.network {
+                Divider()
+                LabeledContent("Last bandwidth test", value: test.date.formatted(.dateTime.month().day().hour().minute()))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: 10) {
+                    bandwidth("Download", speed: test.downloadMbps)
+                    bandwidth("Upload", speed: test.uploadMbps)
+                }
+                if let latency = test.idleMs {
+                    LabeledContent("Idle HTTPS latency", value: latency.formatted(.number.precision(.fractionLength(1))) + " ms")
+                        .font(.caption)
+                }
+            }
         }
+    }
+
+    private func bandwidth(_ title: LocalizedStringKey, speed: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(speed.map { $0.formatted(.number.precision(.fractionLength(1))) + " Mbps" } ?? "—")
+                .font(.subheadline.weight(.medium))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     private func transfer(_ title: LocalizedStringKey, icon: String, bytes: Double?) -> some View {
@@ -119,6 +171,10 @@ struct Dashboard: View {
                 .accessibilityElement(children: .combine)
                 Divider()
                 LabeledContent("Last 7 days", value: model.usage?.week.total.formatted() ?? "—")
+                if let daily = model.usage?.daily, !daily.isEmpty {
+                    LabeledContent("Last 30 days", value: daily.reduce(0, +).formatted())
+                    recentUsageChart(daily)
+                }
                 LabeledContent("All recorded usage", value: model.usage?.all.total.formatted() ?? "—")
                 if let updated = model.usageUpdated {
                     LabeledContent { Text(updated, style: .relative) } label: { Text("Last refresh") }
@@ -128,14 +184,30 @@ struct Dashboard: View {
             }
         }
     }
+
+    private func recentUsageChart(_ daily: [Int64]) -> some View {
+        Chart(daily.indices, id: \.self) { index in
+            BarMark(x: .value("Day", index), y: .value("Token", daily[index]))
+                .foregroundStyle(index == daily.indices.last ? Color.accentColor : Color.accentColor.opacity(0.42))
+        }
+        .chartXAxis(.hidden)
+        .chartYAxis(.hidden)
+        .frame(height: 40)
+        .accessibilityHidden(true)
+    }
+
 }
 
 private struct OverviewCard<Content: View>: View {
-    let title: LocalizedStringKey
-    let icon: String
-    @ViewBuilder var content: Content
+    private let title: Text
+    private let icon: String
+    private let content: Content
 
     init(_ title: LocalizedStringKey, icon: String, @ViewBuilder content: () -> Content) {
+        self.init(title: Text(title), icon: icon, content: content)
+    }
+
+    init(title: Text, icon: String, @ViewBuilder content: () -> Content) {
         self.title = title
         self.icon = icon
         self.content = content()
@@ -143,7 +215,7 @@ private struct OverviewCard<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(title, systemImage: icon)
+            Label { title } icon: { Image(systemName: icon) }
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
             content
@@ -154,14 +226,96 @@ private struct OverviewCard<Content: View>: View {
     }
 }
 
+private struct PeerOverviewCard: View {
+    let peer: DevicePeer
+    let now: Date
+
+    var body: some View {
+        let device = peer.snapshot
+        OverviewCard(title: Text(device.displayName), icon: device.deviceType == "MacBook" ? "laptopcomputer" : "desktopcomputer") {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { freshness }
+                VStack(alignment: .leading, spacing: 4) { freshness }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            if device.hasHardware {
+                HStack(spacing: 8) {
+                    reading("CPU", value: SystemReadings.ratio(device.cpu))
+                    reading("GPU", value: SystemReadings.ratio(device.gpu))
+                    reading("Memory", value: device.ramGiB.map {
+                        $0.formatted(.number.precision(.fractionLength(1))) + " GiB"
+                    } ?? "—")
+                }
+            } else {
+                Text(device.collecting == true ? "Waiting for hardware" : "Hardware collection paused")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if device.availableDiskBytes != nil || device.download != nil || device.upload != nil {
+                VStack(alignment: .leading, spacing: 5) {
+                    if let bytes = device.availableDiskBytes {
+                        LabeledContent("Disk available", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                    }
+                    if let bytes = device.download {
+                        LabeledContent("Download", value: TrafficReadings.rate(bytes))
+                    }
+                    if let bytes = device.upload {
+                        LabeledContent("Upload", value: TrafficReadings.rate(bytes))
+                    }
+                }
+                .font(.caption)
+            }
+            if device.today != nil || device.week != nil || device.month != nil {
+                Divider()
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Codex Token").font(.caption.weight(.semibold))
+                    LabeledContent(Ledger.day(device.date) == Ledger.day(now) ? "Today · UTC" : "Snapshot day · UTC",
+                                   value: device.today?.formatted() ?? "—")
+                    LabeledContent("Last 7 days", value: device.week?.formatted() ?? "—")
+                    LabeledContent("Last 30 days", value: device.month?.formatted() ?? "—")
+                }
+                .font(.caption)
+            }
+        }
+    }
+
+    @ViewBuilder private var freshness: some View {
+        DevicePeerStatus(peer: peer, now: now)
+        Text(peer.snapshot.date, style: .relative)
+    }
+
+    private func reading(_ title: LocalizedStringKey, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct SystemReadings: View {
     @ObservedObject var model: Model
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("This Mac", systemImage: "desktopcomputer")
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
+            HStack {
+                Label("This Mac", systemImage: "desktopcomputer")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if let sample = model.sampledAt {
+                    Text("Last hardware sample \(sample, style: .relative)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if !model.hardwareError {
+                    Text(model.collecting ? "Waiting for hardware" : "Hardware collection paused")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
                     cpu.frame(minWidth: 122)
