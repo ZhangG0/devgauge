@@ -166,11 +166,13 @@ struct Dashboard: View {
         OverviewCard("Codex · Local log", icon: "waveform.path.ecg") {
             VStack(alignment: .leading, spacing: 9) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Today · UTC").font(.caption).foregroundStyle(.secondary)
-                    TokenCountText(value: model.usage?.today.total)
-                        .font(.title.weight(.semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.72)
+                    Text("Today").font(.caption).foregroundStyle(.secondary)
+                    TimelineView(.everyMinute) { _ in
+                        TokenCountText(value: model.usage?.localTokenTotal(on: Date()))
+                            .font(.title.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                    }
                 }
                 .accessibilityElement(children: .combine)
                 Divider()

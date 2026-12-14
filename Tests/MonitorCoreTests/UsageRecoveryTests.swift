@@ -63,6 +63,37 @@ final class UsageRecoveryTests: XCTestCase {
         }
     }
 
+    func testLocalTodayRollsOverAtShanghaiMidnightWithoutChangingUTCTotals() throws {
+        try withDirectory { dir in
+            var ledger = try JSONDecoder().decode(
+                Ledger.self,
+                from: Data(#"{"version":1,"cursors":{},"days":{},"skippedRecords":0,"localTimeZoneID":"Asia/Shanghai"}"#.utf8)
+            )
+            let file = dir.appendingPathComponent("rollout-midnight.jsonl")
+            let before = "2026-12-12T15:59:59Z"
+            let midnight = "2026-12-12T16:00:00Z"
+            let format = Date.ISO8601FormatStyle()
+            let beforeDate = try format.parse(before)
+            let midnightDate = try format.parse(midnight)
+            let previous = token(total: 10, last: 10).replacingOccurrences(of: "2026-12-12T00:00:00Z", with: before)
+            let next = token(total: 16, last: 6).replacingOccurrences(of: "2026-12-12T00:00:00Z", with: midnight)
+
+            try Data(previous.utf8).write(to: file)
+            try ledger.ingest(file)
+            let snapshot = UsageSummary(ledger, now: beforeDate)
+            let transported = try JSONDecoder().decode(UsageSummary.self, from: JSONEncoder().encode(snapshot))
+            XCTAssertEqual(transported.localTokenTotal(on: beforeDate), 10)
+            XCTAssertEqual(transported.localTokenTotal(on: midnightDate), 0)
+
+            try Data((previous + next).utf8).write(to: file)
+            try ledger.ingest(file)
+            let refreshed = UsageSummary(ledger, now: midnightDate)
+            XCTAssertEqual(refreshed.localTokenTotal(on: beforeDate), 10)
+            XCTAssertEqual(refreshed.localTokenTotal(on: midnightDate), 6)
+            XCTAssertEqual(refreshed.today.total, 16)
+        }
+    }
+
     func testDoNotOverwriteUnreadableLedgerOrUnsupportedVersion() throws {
         try withDirectory { dir in
             let location = dir.appendingPathComponent("usage.json")

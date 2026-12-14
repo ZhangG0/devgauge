@@ -580,13 +580,15 @@ struct Panel: View {
                     .controlSize(.mini)
             }
             HStack {
-                Text("Today’s Token · UTC")
+                Text("Today’s Token")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                TokenCountText(value: model.currentUsage?.today.total)
-                    .font(.title2.weight(.semibold).monospacedDigit())
-                    .lineLimit(1)
+                TimelineView(.everyMinute) { _ in
+                    TokenCountText(value: model.currentUsage?.localTokenTotal(on: Date()))
+                        .font(.title2.weight(.semibold).monospacedDigit())
+                        .lineLimit(1)
+                }
             }
             .accessibilityElement(children: .combine)
             Divider()

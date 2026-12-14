@@ -57,6 +57,8 @@ In **Devices → Deduplicated Token Usage**, set up receipt sharing separately o
 
 The importer reads available records in the local Codex sessions and archive folders. On macOS, a file-system event watcher skips quiet scans while a window or sharing is active. File events import only the affected rollouts. A full reconciliation runs at startup, after structural or dropped events, at UTC midnight, and periodically as a fallback. It keeps daily counts and hashed import checkpoints. Eligible new Codex threads use independently identifiable request records when present. Existing imported totals retain their original accounting. Input includes cached input and output includes reasoning, so total tokens equal input plus output. Cache hit rate is cached input divided by input. Observed completed and failed turns are the basis for the success rate.
 
+Today's Token count in the menu bar panel and local overview rolls over at midnight in the local time zone recorded when the ledger first imports usage. Usage analysis, shared device totals, and exports use UTC.
+
 Daily usage, charts and exports use UTC and include all imported history. The usage view shows import timing and data-quality warnings when available.
 
 The active ledger and its mirror live in `~/Library/Application Support/MacMonitor/` as `usage.sqlite` and `usage-backup.sqlite`. Numeric usage stays in the ledger without a time-based expiry. Migration preserves existing daily totals and keeps the original JSON pair for rollback. A refresh uses the newest complete SQLite copy. If both copies are unavailable, the app reports the loss and keeps the older JSON files for recovery. Benchmark history is retained for seven days. [Security and privacy details](SECURITY.md)
