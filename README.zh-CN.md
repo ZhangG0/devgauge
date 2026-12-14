@@ -5,7 +5,7 @@
 Mac Monitor 是面向 Apple 芯片的原生 macOS 菜单栏工具。点波形图标可查看 CPU、GPU、内存、磁盘、实时上下行流量和今日 Codex Token 消耗。进入 **Dashboard** 可进一步查看用量趋势、订阅额度、AI 生成速度和其他 Mac 的状态。
 
 - **AI Usage（用量分析）** 从本机 Codex CLI 会话日志导入统计。查看每日趋势、年度热力图、缓存命中率和可识别轮次的结果，无需登录或 API Key。
-- **AI Performance（AI 性能）** 手动查询官方返回的 Codex 剩余额度，并在确认后测量首 Token 延迟和可见输出速度。
+- **AI Performance（AI 性能）** 展示官方返回的 Codex 剩余额度，并测量首 Token 延迟和可见输出速度。
 - **Devices（设备）** 使用私人同步目录汇总多台 Mac 的设备状态。共享与后台硬件采样都可按需启用。
 - **Network（网络）** 分别展示实时流量和手动测速测出的上下行带宽、空闲 HTTP 往返延迟。
 - **Settings（设置）** 可选菜单栏指标、采样频率、登录时打开、通知和本地数据导出。
@@ -33,13 +33,13 @@ open .build/MacMonitor.app
 
 需要位于 Homebrew 标准路径中的官方 Codex CLI，或 `/Applications` 中的 ChatGPT 桌面版。进入 **AI Performance** 发起 ChatGPT 登录，在官方授权页输入设备码。Mac Monitor 使用独立的 Codex 配置目录，凭证由 Codex 和系统钥匙串管理。
 
-点击查询额度，应用通过 Codex App Server 的 `account/rateLimits/read` 读取当前账号状态，不发起模型对话。页面根据服务端返回展示计划、额度桶、窗口、已用和剩余比例、重置时间以及最近一次成功查询时间。额度仅在本机内存展示。Token 账本记录本机日志用量。 [Codex App Server 文档](https://learn.chatgpt.com/docs/app-server)
+打开菜单栏弹窗或 AI 性能页时会自动查询 Codex 剩余额度，两个界面短时间内共用查询结果。也可点击「查询剩余额度」即时查询。应用通过 Codex App Server 的 `account/rateLimits/read` 读取当前账号状态，查询不消耗生成用的 Token。页面根据服务端返回展示计划、额度桶、窗口、已用和剩余比例、重置时间以及最近一次成功查询时间。额度仅在本机内存展示。Token 账本记录本机日志用量。 [Codex App Server 文档](https://learn.chatgpt.com/docs/app-server)
 
-手动测速在临时 Codex 会话里提交一条固定的合成提示词，可能消耗订阅额度。可查看首 Token 延迟（TTFT）、估算可见输出速度（Token/s）和端到端耗时。对比时优先选同一模型的近期样本，并参考独立的网络测速结果。
+当 Mac Monitor 正在运行且 Mac 未休眠时，已登录 Codex 的账号最新剩余额度高于 10% 即可每小时最多自动测速一次。最近已有测速结果或尝试失败时，自动测速也会延后。可在设置中关闭自动测速，也可在 AI 性能页手动测速。每次测速会在临时 Codex 会话里提交一条固定的合成提示词，可能消耗订阅额度。首 Token 延迟从发送请求算到收到第一段可见文本。估算输出速度用扣除推理 Token 的输出量，除以第一段到最后一段可见文本之间的时间。端到端耗时算到收到本轮完成事件。对比时优先选同一模型的近期样本，并参考独立的网络测速结果。
 
 ### 可选的 GitHub Copilot 额度
 
-在「AI 性能 → GitHub Copilot → 配置」中选择 Node.js、含有 `package.json` 的官方 SDK 安装目录和官方 Copilot CLI 可执行文件。「刷新额度」通过 SDK 的只读方法查询，使用 CLI 已有授权。应用只在点击查询时启动本机 SDK 进程，查询不会自动安装软件或开启 Copilot 会话。Copilot 与 Codex 的额度分别展示。如果服务端未返回额度桶，应用会提示当前授权下暂无可显示结果。 [GitHub Copilot SDK 用量与计费](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing)
+在「AI 性能 → GitHub Copilot → 配置」中选择 Node.js、含有 `package.json` 的官方 SDK 安装目录和官方 Copilot CLI 可执行文件。「查询剩余额度」通过 SDK 的只读方法查询，使用 CLI 已有授权。应用只在点击查询时启动本机 SDK 进程，查询不会自动安装软件或开启 Copilot 会话。Copilot 与 Codex 的额度分别展示。如果服务端未返回额度桶，应用会提示当前授权下暂无可显示结果。 [GitHub Copilot SDK 用量与计费](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing)
 
 ## 在同一 Dashboard 查看多台 Mac
 
@@ -49,7 +49,7 @@ open .build/MacMonitor.app
 
 共享开启时，每台 Mac 约每两分钟更新 `MacMonitor-Devices/` 里的本机快照。按时间显示近期、过期或离线状态。快照时间和硬件采样时间分别表示同步状态与读数时间。来源 Mac 停止采样时，近期快照也可能没有硬件读数。设备行还显示源 Mac 的 Codex 导入状态。同步失败、暂时缺少设备或收到较旧副本时，会显示最近有效读数并标记为「最后已知」。应用重启后可恢复快照时间在七天以内的最后已知读数。
 
-用量按设备展示。复制到多台 Mac 的同一会话可能同时出现在多行。订阅额度留在本机。可在当前 Mac 隐藏一行，或在停止共享时选择清理本机快照。清理旧安装的快照之前，先停止对应安装的共享。跨机传播和版本历史由目录同步服务管理。
+用量按设备展示。复制到多台 Mac 的同一会话可能同时出现在多行。订阅额度留在本机。可在当前 Mac 隐藏一行，或在停止共享时选择清理本机快照。清理旧安装的快照之前，先停止对应安装的共享。跨机传播和版本历史由目录同步服务管理。 收据清理失败时，仍可关闭共享。文件夹恢复可用后，可重新选择原文件夹并重试移除收据。
 
 遇到同一安装的快照冲突副本时，设备页只显示最新有效快照。「管理设备 → 移除快照」可在确认后清理该设备的文件。若源设备仍在共享，它可以再次发布快照。
 
@@ -61,7 +61,7 @@ open .build/MacMonitor.app
 
 总量为输入加输出。缓存输入已经包含在输入里，推理输出已经包含在输出里。例如输入 10 万、缓存 8 万、输出 2 万，总量是 12 万，缓存命中率是 80%。成功率以可识别的完成和失败轮次计算。
 
-UTC 视图包括全部已导入记录。本地日界按开始记录时保存的时区归入符合条件的新数据。旧账本只保留每日 UTC 汇总，切换到本地日界时可以返回 UTC 查看完整历史。符合条件的新 Codex 会话优先使用可识别的逐请求记录，既有汇总保留原统计口径。可在用量页查看来源、更新时间和异常提示。
+菜单栏面板和本机总览的「今日 Token」按账本首次导入时记录的本地时区在凌晨换日。用量分析、多设备汇总和导出按 UTC 日统计。符合条件的新 Codex 会话优先使用可识别的逐请求记录，既有汇总保留原统计口径。可在用量页查看来源、更新时间和异常提示。
 
 当前账本位于 `~/Library/Application Support/MacMonitor/`，主库为 `usage.sqlite`，镜像为 `usage-backup.sqlite`。聚合用量不按时间清理。升级会保留旧账本每日汇总，原 JSON 文件用于回退。刷新时会选取修订号最高的完整数据库。如果 SQLite 主库和镜像都不可用，应用会提示失败，保留旧 JSON 以便恢复。测速历史保留七天。 [安全与隐私说明](SECURITY.md)
 

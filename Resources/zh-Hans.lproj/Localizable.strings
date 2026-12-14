@@ -24,6 +24,7 @@
 "Last refresh" = "最近刷新";
 "Memory" = "内存";
 "Disk" = "磁盘";
+"Disk available" = "磁盘可用";
 "CPU temperature" = "CPU 温度";
 "Elevated memory pressure" = "内存压力较高";
 "Hardware data unavailable. Check macmon." = "硬件数据不可用，请检查 macmon。";
@@ -62,14 +63,24 @@
 "Measured success rate" = "测速成功率";
 "First Token · P50 / P95" = "首 Token · P50 / P95";
 "First visible Token (ms)" = "首个可见 Token（毫秒）";
-"These are manual test samples from the past seven days. Compare similar models and use the Network page to inspect connection conditions." = "显示最近七天的手动测速样本。比较同类模型时，可在网络页检查连接状态。";
+"These are test samples from the past seven days. Compare similar models and use the Network page to inspect connection conditions." = "显示最近七天的测速样本。比较同类模型时，可在网络页检查连接状态。";
+"Testing automatically…" = "正在自动测速…";
+"Automatically test Codex speed" = "自动测量 Codex 速度";
+"While Mac Monitor is running and the Mac is awake, an hourly test may send one synthetic prompt and use subscription quota." = "Mac Monitor 运行且 Mac 未休眠时，每小时最多自动发送一条测速请求，可能消耗订阅额度。";
+"Last test Token use" = "上次测速用量";
+"Elevated" = "偏高";
+"Critical" = "严重";
 "Run a Codex performance test?" = "测试 Codex 响应性能？";
 "This sends one synthetic prompt and may consume subscription quota." = "测试会发送一条合成请求，可能消耗订阅额度。";
 "Codex subscription" = "Codex 订阅额度";
-"Refresh Limits" = "刷新额度";
-"Could not refresh limits. Check sign-in and retry." = "额度刷新失败，请检查登录状态后重试。";
+"Check Remaining Quota" = "查询剩余额度";
+"Could not check remaining quota. Check sign-in and retry." = "无法查询剩余额度，请检查登录状态后重试。";
 "Plan: %@" = "订阅计划 %@";
-"%@ used · %@ remaining" = "已用 %@ · 剩余 %@";
+"Last checked %@" = "上次查询 %@";
+"Remaining" = "剩余";
+"Used %@" = "已用 %@";
+"Resets at %@" = "%@ 重置";
+"Resets %@" = "%@重置";
 "Window" = "额度窗口";
 "Refresh" = "刷新";
 "Stop Sharing…" = "停止共享…";
@@ -79,7 +90,7 @@
 "Stop and Remove My Snapshot" = "停止并移除本机快照";
 "Stop and Keep My Snapshot" = "停止并保留本机快照";
 "The last sync operation failed. Check the folder and its permissions." = "最近一次同步操作失败，请检查目录和访问权限。";
-"Use the same private iCloud Drive folder on each Mac. Sharing is off." = "在每台 Mac 上选择同一个私有 iCloud Drive 目录。当前共享已关闭。";
+"Choose the same private shared folder on each Mac. Sharing is off." = "在各台 Mac 上选择同一个私人共享文件夹。共享已关闭。";
 "Waiting for device snapshots…" = "正在等待设备快照…";
 "Usage is shown per Mac. A copied Codex session may appear on more than one device." = "用量按设备展示。复制的 Codex 会话可能出现在多台设备上。";
 "Hide" = "隐藏";
@@ -111,7 +122,7 @@
 "Memory, disk and quota alerts" = "内存、磁盘与额度提醒";
 "Alert below %lld%% disk free" = "磁盘可用空间低于 %lld%% 时提醒";
 "Alert below %lld%% quota remaining" = "剩余额度低于 %lld%% 时提醒";
-"The app checks quota alerts when you refresh limits. macOS Focus controls delivery." = "刷新额度时检查提醒阈值。macOS 专注模式控制通知送达。";
+"The app checks quota alerts when you check remaining quota. macOS Focus controls delivery." = "查询剩余额度时检查提醒阈值。macOS 专注模式控制通知送达。";
 "Local data" = "本机数据";
 "Export Daily Usage…" = "导出每日用量…";
 "Could not export local usage." = "本机用量导出失败。";
@@ -120,9 +131,10 @@
 "Disk space is low" = "磁盘空间不足";
 "Codex quota is low" = "Codex 剩余额度不足";
 "Range" = "范围";
-"Day boundary" = "日界";
+"Daily totals use UTC" = "按 UTC 日统计";
 "Local" = "本地时区";
 "Codex usage could not be read." = "无法读取 Codex 用量。";
+"Could not refresh Codex usage. Showing the last available totals." = "Codex 用量刷新失败。当前显示上次可用的统计。";
 "Waiting for the first local import…" = "正在等待首次本机导入…";
 "Daily average" = "日均消耗";
 "Change from the previous period" = "与上一周期相比";
@@ -134,8 +146,6 @@
 "Average Token per recorded turn" = "每项已记录任务平均 Token";
 "Daily Token" = "每日 Token";
 "Activity this year" = "年度用量热力图";
-"Local day boundary · %@" = "本地日界 · %@";
-"Previously imported totals are available in UTC. Local days cover events imported after the migration." = "此前导入的用量按 UTC 保留。本地日界覆盖迁移后导入的事件。";
 "Source: local Codex rollout counters. Recorded turns and coverage depend on the events available in local logs." = "数据来自本机 Codex 日志计数器。任务和覆盖范围取决于本机可用日志。";
 "Usage was restored from the local backup." = "用量已从本机备份恢复。";
 "Skipped conflicting files: %lld" = "跳过的冲突文件：%lld";
@@ -227,3 +237,20 @@
 "Verified %@ ago" = "%@前验证";
 "Waiting for verified receipts…" = "正在等待已验证的收据…";
 "Enable on each Mac to count copied Codex requests once." = "在各台 Mac 上启用后，复制的 Codex 请求只计一次。";
+
+"Other Macs" = "其他 Mac";
+"Open Devices" = "打开设备页";
+"Last bandwidth test" = "上次带宽测试";
+"Snapshot day · UTC" = "快照当日 · UTC";
+"Last hardware sample %@" = "最近硬件采样 %@前";
+"Codex Token" = "Codex Token";
+
+"AI Details" = "AI 详情";
+"Today’s Token" = "今日 Token";
+"Last AI speed test" = "最近 AI 测速";
+"No speed test yet" = "暂无测速";
+"Remaining quota" = "剩余额度";
+"Check in AI Performance" = "在 AI 性能页查询";
+"View quota details" = "查看额度详情";
+
+"Sharing is off. Some receipt files may remain. Reopen the same folder to retry removal." = "共享已关闭。共享文件夹中可能仍有收据文件。重新选择同一文件夹可重试移除。";

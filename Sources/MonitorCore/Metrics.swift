@@ -6,6 +6,49 @@ public struct Hardware: Codable, Sendable {
     public struct Temperature: Codable, Sendable { public let cpu_temp_avg: Double? }
     public let cpu_active_ratio: Double?, gpu_active_ratio: Double?, memory: Memory?, temp: Temperature?
 }
+
+public enum HardwareStatus: Equatable, Sendable {
+    case unavailable, normal, elevated, critical
+
+    public static func memory(pressure: Int?) -> Self {
+        switch pressure {
+        case 0: .normal
+        case 1: .elevated
+        case 2: .critical
+        default: .unavailable
+        }
+    }
+
+    public static func disk(free: Double?) -> Self {
+        guard let free, free.isFinite, (0...1).contains(free) else { return .unavailable }
+        if free <= 0.05 { return .critical }
+        return free <= 0.10 ? .elevated : .normal
+    }
+}
+
+public struct SustainedHardwareLoad {
+    public private(set) var status = HardwareStatus.unavailable
+    private var elevatedSince: TimeInterval?
+    private var criticalSince: TimeInterval?
+
+    public init() {}
+
+    public mutating func record(_ load: Double?, at uptime: TimeInterval) {
+        guard let load, load.isFinite, (0...1).contains(load) else {
+            self = Self()
+            return
+        }
+        elevatedSince = load >= 0.80 ? elevatedSince ?? uptime : nil
+        criticalSince = load >= 0.95 ? criticalSince ?? uptime : nil
+        if let criticalSince, uptime - criticalSince >= 5 {
+            status = .critical
+        } else if let elevatedSince, uptime - elevatedSince >= 5 {
+            status = .elevated
+        } else {
+            status = .normal
+        }
+    }
+}
 public struct NetworkResult: Codable, Sendable {
     public enum Source: String, Codable, Sendable { case apple, cloudflare }
     public struct Issue: Codable, Sendable, Equatable {

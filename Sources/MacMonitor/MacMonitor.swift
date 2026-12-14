@@ -7,6 +7,7 @@ import MonitorCore
 
 @MainActor final class Model: ObservableObject {
     let group = DeviceGroup()
+    @Published var dashboardPage: Dashboard.Page? = .overview
     private var usageDay: String?
     var currentUsage: UsageSummary? {
         guard usageImportEnabled, !usageError, usageDay == Ledger.day(Date()), let lastUsageRefresh,
@@ -14,14 +15,20 @@ import MonitorCore
         return usage
     }
     @Published var hardware: Hardware?
+    private(set) var cpuLoad = SustainedHardwareLoad()
+    private(set) var gpuLoad = SustainedHardwareLoad()
     @Published var traffic: Traffic?
     private var trafficSampler = TrafficSampler()
     @Published var disk: String = "—"
-    private var sampledAt: Date?
+    private(set) var sampledAt: Date?
     @Published var collecting = false
     private var diskFree: Int64?
     private var diskCapacity: Int64?
     private var lastDiskRefresh: ContinuousClock.Instant?
+    var availableDisk: String {
+        guard let diskFree else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: diskFree, countStyle: .file)
+    }
     var diskFreePercent: Double? {
         guard let diskFree, let diskCapacity, diskCapacity > 0 else { return nil }
         return Double(diskFree) / Double(diskCapacity)
@@ -37,6 +44,11 @@ import MonitorCore
     @Published private(set) var quotaError = false
     @Published var codex: CodexResult?
     @Published var codexRunning = false
+    private(set) var codexRunningAutomatically = false
+    @Published var automaticCodexTests = UserDefaults.standard.object(forKey: "automaticCodexTests") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(automaticCodexTests, forKey: "automaticCodexTests") }
+    }
+    private var lastAutomaticCodexAttempt = UserDefaults.standard.object(forKey: "lastAutomaticCodexAttempt") as? Date
     @Published var codexError: String?
     @Published private(set) var codexSignedIn = false
     @Published private(set) var codexChecking = false
@@ -47,6 +59,7 @@ import MonitorCore
     private var codexAccountTask: Task<Bool, Error>?
     private var codexBenchmarkTask: Task<CodexResult, Error>?
     private var codexQuotaTask: Task<SubscriptionQuota, Error>?
+    private var lastQuotaAttempt: ContinuousClock.Instant?
     @Published private(set) var codexHistory: [CodexResult] = []
     @Published private(set) var failedCodexAttempts: [Date] = []
     @Published var usage: UsageSummary?
@@ -82,6 +95,8 @@ import MonitorCore
     func stopSampling() {
         trafficSampler = TrafficSampler()
         traffic = nil
+        cpuLoad = SustainedHardwareLoad()
+        gpuLoad = SustainedHardwareLoad()
         hardware = nil
         disk = "—"
         diskFree = nil
@@ -97,12 +112,17 @@ import MonitorCore
             do {
                 for try await sample in Collectors.hardwareStream(intervalMilliseconds: interval * 1000) {
                     guard !Task.isCancelled else { return }
+                    let uptime = ProcessInfo.processInfo.systemUptime
+                    cpuLoad.record(sample.cpu_active_ratio, at: uptime)
+                    gpuLoad.record(sample.gpu_active_ratio, at: uptime)
                     hardware = sample
                     sampledAt = Date()
                     if hardwareError { hardwareError = false }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
+                cpuLoad = SustainedHardwareLoad()
+                gpuLoad = SustainedHardwareLoad()
                 if hardware != nil { hardware = nil }
                 sampledAt = nil
                 if !hardwareError { hardwareError = true }
@@ -202,8 +222,14 @@ import MonitorCore
     }
     func cancelNetwork() { networkTask?.cancel() }
 
+    func refreshQuotaIfNeeded() async {
+        if let lastQuotaAttempt, lastQuotaAttempt.duration(to: .now) < .seconds(60) { return }
+        await refreshQuota()
+    }
+
     func refreshQuota() async {
-        guard !quotaBusy, !codexRunning, !codexChecking, !codexSigningIn else { return }
+        guard !Task.isCancelled, !quotaBusy, !codexRunning, !codexChecking, !codexSigningIn else { return }
+        lastQuotaAttempt = .now
         quotaBusy = true
         quotaError = false
         let job = Task { try await CodexQuota().readQuotaCancellable() }
@@ -217,6 +243,10 @@ import MonitorCore
             codexSignedIn = true
         } catch is CancellationError {
             return
+        } catch CodexBenchmarkError.subscriptionRequired {
+            quota = nil
+            quotaError = true
+            codexSignedIn = false
         } catch {
             quotaError = true
         }
@@ -261,6 +291,9 @@ import MonitorCore
     func signInToCodex() {
         guard codexLogin == nil, !codexChecking, !codexRunning, !quotaBusy else { return }
         codexSigningIn = true
+        quota = nil
+        quotaError = false
+        lastQuotaAttempt = nil
         codexLoginError = nil
         codexError = nil
         codexLogin = Task { [weak self] in
@@ -294,14 +327,41 @@ import MonitorCore
         }
     }
 
-    func benchmarkCodex() async {
-        guard codexSignedIn, !codexRunning, !networkRunning, !codexSigningIn, !quotaBusy else { return }
+    private var latestCodexAttempt: Date? {
+        [lastAutomaticCodexAttempt, failedCodexAttempts.last].compactMap { $0 }.max()
+    }
+
+    func refreshAutomaticCodexSample() async -> TimeInterval {
+        let interval = CodexBenchmark.automaticInterval
+        guard !Task.isCancelled, automaticCodexTests else { return interval }
+        let delay = CodexBenchmark.automaticDelay(now: Date(), latestSample: codex?.date, lastAttempt: latestCodexAttempt)
+        if delay > 0 { return delay }
+        if codexRunning || networkRunning || codexChecking || codexSigningIn || quotaBusy { return 60 }
+        await refreshQuotaIfNeeded()
+        if quotaBusy { return 60 }
+        await benchmarkCodex(automatically: true)
+        return interval
+    }
+
+    func benchmarkCodex(automatically: Bool = false) async {
+        guard !Task.isCancelled, codexSignedIn, !codexRunning, !networkRunning,
+              !codexChecking, !codexSigningIn, !quotaBusy else { return }
+        if automatically {
+            let now = Date()
+            guard automaticCodexTests, !quotaError,
+                  CodexBenchmark.shouldRunAutomatically(now: now, latestSample: codex?.date,
+                                                        lastAttempt: latestCodexAttempt, quota: quota) else { return }
+            lastAutomaticCodexAttempt = now
+            UserDefaults.standard.set(now, forKey: "lastAutomaticCodexAttempt")
+        }
+        codexRunningAutomatically = automatically
         codexRunning = true
         codexError = nil
         let job = Task { try await CodexBenchmark.runCancellable() }
         codexBenchmarkTask = job
         defer {
             codexBenchmarkTask = nil
+            codexRunningAutomatically = false
             codexRunning = false
         }
         do {
@@ -335,6 +395,10 @@ import MonitorCore
         codexAccountTask?.cancel()
         codexBenchmarkTask?.cancel()
         codexQuotaTask?.cancel()
+    }
+
+    func cancelAutomaticCodexTest() {
+        if codexRunningAutomatically { codexBenchmarkTask?.cancel() }
     }
 
     func clearUsage() async throws {
@@ -437,13 +501,14 @@ struct Panel: View {
 
     @ObservedObject var model: Model
     var dashboard: () -> Void
+    var codexDetails: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             header
+            codex
             system
             traffic
-            codex
         }
         .padding(16)
         .frame(width: Self.width)
@@ -483,14 +548,16 @@ struct Panel: View {
             Grid(horizontalSpacing: 8, verticalSpacing: 8) {
                 GridRow {
                     metric("CPU", icon: "cpu", value: SystemReadings.ratio(hardware?.cpu_active_ratio),
-                           level: hardware?.cpu_active_ratio)
+                           level: hardware?.cpu_active_ratio, status: model.cpuLoad.status)
                     metric("GPU", icon: "square.stack.3d.up", value: SystemReadings.ratio(hardware?.gpu_active_ratio),
-                           level: hardware?.gpu_active_ratio)
+                           level: hardware?.gpu_active_ratio, status: model.gpuLoad.status)
                 }
                 GridRow {
                     metric("Memory", icon: "memorychip", value: SystemReadings.memoryValue(used: memory?.ram_usage, total: memory?.ram_total),
-                           level: memoryRatio)
-                    metric("Disk", icon: "internaldrive", value: model.disk, level: model.diskFreePercent)
+                           level: memoryRatio, status: .memory(pressure: memory?.pressure_level))
+                    metric("Disk available", icon: "internaldrive", value: model.availableDisk,
+                           level: model.diskFreePercent, status: .disk(free: model.diskFreePercent))
+                        .help(model.disk)
                 }
             }
             if let temperature = hardware?.temp?.cpu_temp_avg {
@@ -499,25 +566,19 @@ struct Panel: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
-            if model.hardwareError || (memory?.pressure_level ?? 0) >= 2 || !model.thermal.isEmpty {
-                HardwareNotices(model: model)
-            }
+            HardwareNotices(model: model)
         }
     }
 
-    private func metric(_ title: LocalizedStringKey, icon: String, value: String, level: Double?) -> some View {
+    private func metric(_ title: LocalizedStringKey, icon: String, value: String, level: Double?,
+                        status: HardwareStatus) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Label(title, systemImage: icon)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
+            HardwareReadingTitle(title: title, icon: icon, status: status)
             Text(value)
                 .font(.system(size: 16, weight: .semibold).monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-            ProgressView(value: level.map { min(max($0, 0), 1) } ?? 0)
-                .progressViewStyle(.linear)
-                .controlSize(.mini)
-                .accessibilityHidden(true)
+            HardwareReadingBar(level: level, status: status)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
@@ -550,30 +611,91 @@ struct Panel: View {
     }
 
     private var codex: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Codex Token").font(.subheadline.weight(.semibold))
-                    Text("Today · UTC").font(.caption).foregroundStyle(.secondary)
-                }
+                Label("Codex", systemImage: "waveform.path.ecg")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
-                Text(model.usage?.today.total.formatted() ?? "—")
-                    .font(.system(size: 19, weight: .semibold).monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                Button("AI Details", action: codexDetails)
+                    .controlSize(.mini)
+            }
+            HStack {
+                Text("Today’s Token")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                TimelineView(.everyMinute) { _ in
+                    TokenCountText(value: model.currentUsage?.localTokenTotal(on: Date()))
+                        .font(.title2.weight(.semibold).monospacedDigit())
+                        .lineLimit(1)
+                }
             }
             .accessibilityElement(children: .combine)
+            Divider()
+            HStack(alignment: .top, spacing: 12) {
+                speedSummary
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                quotaSummary
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if !model.usageImportEnabled {
                 Text("Local log import paused").font(.caption).foregroundStyle(.secondary)
-            } else if model.usageBusy {
-                Text("Updating local usage…").font(.caption).foregroundStyle(.secondary)
             } else if model.usageError {
                 Label("Local usage refresh failed", systemImage: "exclamationmark.circle").font(.caption)
+            } else if model.usageBusy && model.currentUsage == nil {
+                Text("Updating local usage…").font(.caption).foregroundStyle(.secondary)
             }
         }
-        .padding(10)
+        .padding(11)
         .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
     }
+
+    private var speedSummary: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label("Last AI speed test", systemImage: "bolt")
+                .font(.caption).foregroundStyle(.secondary)
+            if model.codexRunningAutomatically {
+                Text("Testing automatically…").font(.caption).foregroundStyle(.secondary)
+            } else if let sample = model.codex, sample.tokensPerSecond.isFinite, sample.tokensPerSecond >= 0 {
+                Text(sample.tokensPerSecond.formatted(.number.precision(.fractionLength(1))) + " Token/s")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+            } else {
+                Text("No speed test yet").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var quotaSummary: some View {
+        let windows = model.quota?.codexWindows(at: Date()) ?? []
+        return VStack(alignment: .leading, spacing: 3) {
+            Label("Remaining quota", systemImage: "gauge.with.dots.needle.33percent")
+                .font(.caption).foregroundStyle(.secondary)
+            if !windows.isEmpty {
+                ForEach(windows) { window in
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text((window.remaining / 100).formatted(.percent.precision(.fractionLength(0...1))))
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                        Text(quotaWindowDuration(window.windowDurationMins))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                if model.quotaError {
+                    Text("Last known").font(.caption2).foregroundStyle(.secondary)
+                }
+            } else if model.quotaBusy {
+                Text("Checking…").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button(action: codexDetails) {
+                    Text(model.quotaError ? "Check in AI Performance" : "View quota details")
+                        .font(.caption)
+                }
+                .buttonStyle(.link)
+            }
+        }
+    }
+
 }
 
 @MainActor final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
@@ -581,12 +703,17 @@ struct Panel: View {
     private let model = Model()
     private var panel: NSPopover?
     private var panelHeightLimit: CGFloat?
+    private var panelLocalEvents: Any?
+    private var panelGlobalClicks: Any?
     private var usageRefresh: Task<Void, Never>?
     private var sampling: Task<Void, Never>?
     private var localMetrics: Task<Void, Never>?
+    private var automaticCodexSchedule: Task<Void, Never>?
     private var statusMenuMonitor: Any?
     private var dashboardWindow: NSWindow?
+    private var dashboardRequested = false
     private var isSuspended = false
+    private var wakeCheck: Task<Void, Never>?
     private var configuredInterval: Int?
     private var preferences: Set<AnyCancellable> = []
     private lazy var alerts = MonitorAlerts(model: model)
@@ -607,6 +734,10 @@ struct Panel: View {
             return nil
         }
         model.restoreBenchmarks()
+        model.$automaticCodexTests
+            .receive(on: RunLoop.main)
+            .sink { [weak self] enabled in self?.updateAutomaticCodexSchedule(enabled: enabled) }
+            .store(in: &preferences)
         updateCollectors()
         model.group.start(model)
         alerts.start()
@@ -639,11 +770,22 @@ struct Panel: View {
         }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        resumeCollection(notification)
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        panel?.close()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        stopPanelDismissal()
+        wakeCheck?.cancel()
         if let statusMenuMonitor { NSEvent.removeMonitor(statusMenuMonitor) }
         usageRefresh?.cancel()
         usageRefresh = nil
         localMetrics?.cancel()
+        automaticCodexSchedule?.cancel()
         localMetrics = nil
         sampling?.cancel()
         model.setUsageActive(false)
@@ -679,39 +821,72 @@ struct Panel: View {
     }
 
     @objc private func suspendPanel(_ notification: Notification) {
+        wakeCheck?.cancel()
+        wakeCheck = nil
         isSuspended = true
+        updateAutomaticCodexSchedule(enabled: model.automaticCodexTests)
         panel?.close()
         model.group.suspend(true, model: model)
         updateCollectors()
     }
 
     @objc private func resumeCollection(_ notification: Notification) {
-        guard CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+        guard isSuspended, !resumeWhenDisplayIsReady(), wakeCheck == nil else { return }
+        // A full wake can arrive before WindowServer has turned the display on.
+        wakeCheck = Task { [weak self] in
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                if self.resumeWhenDisplayIsReady() { return }
+            }
+            self?.wakeCheck = nil
+        }
+    }
+
+    private func resumeWhenDisplayIsReady() -> Bool {
+        guard CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return false }
+        wakeCheck?.cancel()
+        wakeCheck = nil
         isSuspended = false
+        updateAutomaticCodexSchedule(enabled: model.automaticCodexTests)
         model.group.suspend(false, model: model)
+        if dashboardRequested, dashboardWindow?.isVisible != true, dashboardWindow?.isMiniaturized != true {
+            // Restore a system-dismissed Dashboard without taking keyboard focus.
+            dashboard().orderFrontRegardless()
+        }
         updateCollectors()
+        return true
     }
 
     @objc private func openDashboard() {
-        if dashboardWindow == nil {
-            let host = NSHostingController(rootView: Dashboard(model: model, group: model.group))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 660),
-                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                                  backing: .buffered, defer: false)
-            window.contentViewController = host
-            window.setContentSize(NSSize(width: 920, height: 660))
-            window.minSize = NSSize(width: 695, height: 490)
-            window.title = "Mac Monitor"
-            window.isReleasedWhenClosed = false
-            window.delegate = self
-            if !window.setFrameUsingName("MacMonitorDashboard") { window.center() }
-            window.setFrameAutosaveName("MacMonitorDashboard")
-            dashboardWindow = window
-        }
+        dashboardRequested = true
         NSApp.activate(ignoringOtherApps: true)
-        dashboardWindow?.makeKeyAndOrderFront(nil)
+        dashboard().makeKeyAndOrderFront(nil)
         panel?.close()
         updateCollectors()
+    }
+
+    private func dashboard() -> NSWindow {
+        if let dashboardWindow { return dashboardWindow }
+        let host = NSHostingController(rootView: Dashboard(model: model, group: model.group))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 660),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.contentViewController = host
+        window.setContentSize(NSSize(width: 920, height: 660))
+        window.minSize = NSSize(width: 695, height: 490)
+        window.title = "Mac Monitor"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        if !window.setFrameUsingName("MacMonitorDashboard") { window.center() }
+        window.setFrameAutosaveName("MacMonitorDashboard")
+        dashboardWindow = window
+        return window
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === dashboardWindow { dashboardRequested = false }
+        return true
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -721,8 +896,15 @@ struct Panel: View {
         updateCollectors()
     }
 
-    func windowDidMiniaturize(_ notification: Notification) { updateCollectors() }
-    func windowDidDeminiaturize(_ notification: Notification) { updateCollectors() }
+    func windowDidMiniaturize(_ notification: Notification) {
+        if !isSuspended { dashboardRequested = false }
+        updateCollectors()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        dashboardRequested = true
+        updateCollectors()
+    }
 
     private func updateCollectors() {
         let foreground = panel?.isShown == true || dashboardWindow.map { $0.isVisible && !$0.isMiniaturized } == true
@@ -762,6 +944,22 @@ struct Panel: View {
         }
     }
 
+    private func updateAutomaticCodexSchedule(enabled: Bool) {
+        guard enabled, !isSuspended else {
+            automaticCodexSchedule?.cancel()
+            automaticCodexSchedule = nil
+            model.cancelAutomaticCodexTest()
+            return
+        }
+        guard automaticCodexSchedule == nil else { return }
+        automaticCodexSchedule = Task { [weak model] in
+            while !Task.isCancelled, let model {
+                let delay = await model.refreshAutomaticCodexSample()
+                try? await Task.sleep(for: .seconds(delay))
+            }
+        }
+    }
+
     @objc private func togglePanel() {
         if let panel, panel.isShown {
             panel.performClose(nil)
@@ -775,9 +973,13 @@ struct Panel: View {
         if panelHeightLimit != limit {
             // Reuse the SwiftUI host when reopening the status popover on the same display.
             let dashboard: () -> Void = { [weak self] in self?.openDashboard() }
+            let codexDetails: () -> Void = { [weak self] in
+                self?.model.dashboardPage = .performance
+                self?.openDashboard()
+            }
             let host = NSHostingController(rootView: ViewThatFits(in: .vertical) {
-                Panel(model: model, dashboard: dashboard)
-                ScrollView { Panel(model: model, dashboard: dashboard) }.frame(height: limit)
+                Panel(model: model, dashboard: dashboard, codexDetails: codexDetails)
+                ScrollView { Panel(model: model, dashboard: dashboard, codexDetails: codexDetails) }.frame(height: limit)
             }.frame(width: Panel.width).frame(maxHeight: limit))
             host.sizingOptions = [.preferredContentSize]
             panel.contentViewController = host
@@ -787,10 +989,51 @@ struct Panel: View {
         self.panel = panel
         NSApp.activate(ignoringOtherApps: true)
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if panel.isShown { startPanelDismissal(panel, anchor: button) }
         updateCollectors()
+        Task { [weak model] in await model?.refreshQuotaIfNeeded() }
+    }
+
+    private func startPanelDismissal(_ panel: NSPopover, anchor: NSStatusBarButton) {
+        stopPanelDismissal()
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        panelLocalEvents = NSEvent.addLocalMonitorForEvents(matching: [clicks, .keyDown]) { [weak panel, weak anchor] event in
+            guard let panel, panel.isShown else { return event }
+            if event.type == .keyDown {
+                guard event.keyCode == 53 else { return event }
+                panel.close()
+                return nil
+            }
+            if let anchor, let window = anchor.window, event.window === window,
+               anchor.bounds.contains(anchor.convert(event.locationInWindow, from: nil)) {
+                return event
+            }
+            if let contentWindow = panel.contentViewController?.view.window {
+                var clickedWindow = event.window
+                while let window = clickedWindow {
+                    if window === contentWindow { return event }
+                    clickedWindow = window.parent
+                }
+            }
+            panel.close()
+            return event
+        }
+        // Cross-application clicks don't pass through this application's local event monitor.
+        panelGlobalClicks = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak panel] _ in
+            if panel?.isShown == true { panel?.close() }
+        }
+    }
+
+    private func stopPanelDismissal() {
+        if let panelLocalEvents { NSEvent.removeMonitor(panelLocalEvents) }
+        if let panelGlobalClicks { NSEvent.removeMonitor(panelGlobalClicks) }
+        panelLocalEvents = nil
+        panelGlobalClicks = nil
     }
 
     func popoverDidClose(_ notification: Notification) {
+        guard panel?.isShown != true else { return }
+        stopPanelDismissal()
         updateCollectors()
     }
 

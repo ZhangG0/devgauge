@@ -22,7 +22,7 @@ struct CopilotQuotaView: View {
                     if let query {
                         Button("Cancel") { query.cancel() }
                     } else {
-                        Button("Refresh Limits", action: read)
+                        Button("Check Remaining Quota", action: read)
                     }
                 }
                 Button("Configure…") { showConfiguration = true }

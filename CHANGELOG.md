@@ -4,8 +4,19 @@
 
 ### Dashboard and device monitoring
 
+- Mark previous Codex totals when the current usage refresh fails.
+- Keep the daily usage save panel attached to the Dashboard window.
+- Stop device sharing even when receipt settings cannot be read, and keep receipt publishing off until cleanup succeeds.
+- Start alert cooldown only after macOS accepts the notification request.
+- Reduce Overview layout work during live updates while keeping narrow-window layouts.
 - Added a separate Dashboard for overview, devices, AI usage, AI performance, network and settings.
+- Dismiss the menu bar popover on outside clicks, switching apps and Escape.
+- Prioritize AI in the popover with compact token totals, recent output speed and on-open quota checks.
+- Show synchronized Macs on Overview and add local reading freshness, recent speed test results and a 30-day usage trend.
+- Make remaining quota easier to scan and localize query and reset times.
+- Make the Dashboard overview responsive, use a single UTC reporting day, and clarify that quota checks read remaining quota.
 - Add a Finder app icon and group the menu bar popover into hardware, traffic and daily Codex usage.
+- Restore an open Dashboard after sleep and resume foreground hardware collection when the display returns.
 - Reuse the menu bar popover while reopening on the same display, and stop foreground collectors when it closes.
 - Expanded private folder snapshots with device aliases and types, hardware-sample time, disk availability and thirty-day local token totals. Added snapshot status, conflict-copy selection, and confirmation before removing a device snapshot.
 - Preserve the selected folder’s last-known device readings through temporary sync failures and show the Codex collection state on each device.

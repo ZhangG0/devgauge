@@ -384,4 +384,98 @@ final class UsageReceiptExportTests: XCTestCase {
             XCTAssertEqual(try SharedUsageSync.synchronize(folder: shared, store: b, at: now)?.month, 35)
         }
     }
+
+    func testImportedRolloutCopiesKeepDeviceTotalsAndShareOneVerifiedRequest() throws {
+        try inTemporaryStore { folder in
+            let miniStore = folder.appendingPathComponent("mini-store", isDirectory: true)
+            let notebookStore = folder.appendingPathComponent("notebook-store", isDirectory: true)
+            let miniLogs = folder.appendingPathComponent("mini-logs", isDirectory: true)
+            let notebookLogs = folder.appendingPathComponent("notebook-logs", isDirectory: true)
+            let shared = folder.appendingPathComponent("shared", isDirectory: true)
+            for directory in [miniStore, notebookStore, shared] {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            }
+            for root in [miniLogs, notebookLogs] {
+                try FileManager.default.createDirectory(at: root.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+            }
+            let fence = Date().addingTimeInterval(-60)
+            let born = fence.addingTimeInterval(1)
+            let format = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+            let created = format.format(born.addingTimeInterval(1))
+            let recorded = format.format(born.addingTimeInterval(2))
+            let now = born.addingTimeInterval(3)
+            let millis = String(format: "%012llx", UInt64(born.timeIntervalSince1970 * 1_000))
+            let copied = "sessions/rollout-copied.jsonl"
+            let local = "sessions/rollout-local.jsonl"
+            let replay = "sessions/rollout-replay.jsonl"
+            let legacy = "sessions/rollout-unattributed.jsonl"
+            let privatePath = "/Private/fixture-project"
+            let privatePrompt = "synthetic private prompt"
+
+            func rollout(owner: String, response: String, input: Int, output: Int) -> String {
+                let thread = "\(millis.prefix(8))-\(millis.suffix(4))-7000-8000-\(owner)"
+                let header = #"{"type":"session_meta","payload":{"id":"\#(thread)","timestamp":"\#(created)","cwd":"\#(privatePath)"}}"#
+                let message = #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"\#(privatePrompt)"}]}}"#
+                let receipt = #"{"type":"token_usage_record","timestamp":"\#(recorded)","payload":{"thread_id":"\#(thread)","response_id":"\#(response)","usage":{"input_tokens":\#(input),"output_tokens":\#(output)}}}"#
+                return [header, message, receipt, ""].joined(separator: "\n")
+            }
+            let sharedRollout = rollout(owner: "000000000001", response: "fixture-copied-request", input: 10, output: 3)
+            try Data(sharedRollout.utf8).write(to: miniLogs.appendingPathComponent(copied))
+            try Data(sharedRollout.utf8).write(to: notebookLogs.appendingPathComponent(copied))
+            try Data(rollout(owner: "000000000002", response: "fixture-mini-request", input: 7, output: 1).utf8)
+                .write(to: miniLogs.appendingPathComponent(local))
+            try Data(rollout(owner: "000000000003", response: "fixture-notebook-request", input: 20, output: 2).utf8)
+                .write(to: notebookLogs.appendingPathComponent(local))
+
+            func importRollouts(_ paths: [String], from root: URL, into store: URL) throws -> UsageSummary {
+                try LocalStore.updateUsageDatabase(in: store, now: fence) { ledger, batch in
+                    let result = try LocalStore.importChangedUsage(root: root, relativePaths: paths, ledger: &ledger,
+                                                                   receiptBatch: batch)
+                    XCTAssertEqual(result, RolloutDeltaResult())
+                }
+            }
+            XCTAssertEqual(try importRollouts([copied, local], from: miniLogs, into: miniStore).all.total, 21)
+            XCTAssertEqual(try importRollouts([copied, local], from: notebookLogs, into: notebookStore).all.total, 35)
+            XCTAssertNil(try SharedUsageSync.synchronize(folder: shared, store: miniStore, at: now))
+            _ = try SharedUsageSync.enable(folder: shared, store: miniStore, expectedNamespaceID: nil)
+            let namespace = try XCTUnwrap(SharedUsageDirectory.discoverNamespaceID(inSelectedFolder: shared))
+            _ = try SharedUsageSync.enable(folder: shared, store: notebookStore, expectedNamespaceID: namespace)
+            XCTAssertEqual(try SharedUsageSync.synchronize(folder: shared, store: miniStore, at: now)?.today, 21)
+            let group = try XCTUnwrap(SharedUsageSync.synchronize(folder: shared, store: notebookStore, at: now))
+            XCTAssertEqual([group.today, group.week, group.month], [43, 43, 43])
+            XCTAssertFalse(group.hasIncompleteCoverage)
+
+            let wire = shared.appendingPathComponent(SharedUsageDirectory.folderName)
+            func shards() throws -> [String: Data] {
+                let files = try FileManager.default.contentsOfDirectory(at: wire, includingPropertiesForKeys: nil)
+                    .filter { $0.lastPathComponent.hasPrefix("shard-") }
+                return try Dictionary(uniqueKeysWithValues: files.map { ($0.lastPathComponent, try Data(contentsOf: $0)) })
+            }
+            let published = try shards()
+            XCTAssertEqual(published.count, 2)
+            for bytes in published.values {
+                let json = String(decoding: bytes, as: UTF8.self)
+                for marker in ["fixture-copied-request", "fixture-mini-request", "fixture-notebook-request",
+                               millis.prefix(8).description + "-" + millis.suffix(4).description,
+                               privatePath, privatePrompt, "quota"] {
+                    XCTAssertFalse(json.contains(marker), "Shared receipt includes local data: \(marker)")
+                }
+            }
+            try Data(sharedRollout.utf8).write(to: miniLogs.appendingPathComponent(replay))
+            XCTAssertEqual(try importRollouts([replay], from: miniLogs, into: miniStore).all.total, 21)
+            XCTAssertEqual(try SharedUsageSync.synchronize(folder: shared, store: miniStore, at: now)?.today, 43)
+            XCTAssertEqual(try shards(), published)
+
+            let unattributed = #"{"timestamp":"\#(recorded)","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5,"output_tokens":0},"last_token_usage":{"input_tokens":5,"output_tokens":0}}}}"# + "\n"
+            try Data(unattributed.utf8).write(to: notebookLogs.appendingPathComponent(legacy))
+            XCTAssertEqual(try importRollouts([legacy], from: notebookLogs, into: notebookStore).all.total, 40)
+            let partial = try XCTUnwrap(SharedUsageSync.synchronize(folder: shared, store: notebookStore, at: now))
+            XCTAssertEqual(partial.today, 43)
+            XCTAssertTrue(partial.hasIncompleteCoverage)
+
+            try SharedUsageSync.disable(folder: shared, store: notebookStore)
+            XCTAssertEqual(try shards().count, 1)
+            XCTAssertEqual(try SharedUsageSync.synchronize(folder: shared, store: miniStore, at: now)?.today, 21)
+        }
+    }
 }

@@ -1337,6 +1337,8 @@ public struct UsageSummary: Codable, Sendable {
     public let today: Usage
     public let week: Usage
     public let all: Usage
+    private let localTimeZoneID: String?
+    private let localTokenTotals: [String: Int64]?
     public let skippedRecords: Int
     public let source: UsageSource
     public let chatGPTSource: UsageSource?
@@ -1351,6 +1353,11 @@ public struct UsageSummary: Codable, Sendable {
     public let openTurns: Int?
     public fileprivate(set) var unreadableRollouts: Int?
 
+    public func localTokenTotal(on date: Date) -> Int64? {
+        guard let localTimeZoneID, let zone = TimeZone(identifier: localTimeZoneID) else { return nil }
+        return localTokenTotals?[Ledger.day(date, in: zone)]
+    }
+
     public init(_ ledger: Ledger, now: Date = Date(), restored: Bool = false) {
         self.restored = restored
         refreshedAt = now
@@ -1364,6 +1371,20 @@ public struct UsageSummary: Codable, Sendable {
         today = ledger.summary(from: Ledger.day(now), through: Ledger.day(now))
         week = ledger.summary(from: Ledger.day(now.addingTimeInterval(-6 * 86_400)), through: Ledger.day(now))
         all = ledger.summary()
+        let localDays = ledger.localDays ?? (ledger.days.isEmpty ? [:] : nil)
+        let localZone = ledger.localTimeZoneID.flatMap(TimeZone.init(identifier:)) ?? .current
+        localTimeZoneID = localDays == nil ? nil : localZone.identifier
+        if let localDays {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = localZone
+            let adjacentDays = (-1...1).compactMap { calendar.date(byAdding: .day, value: $0, to: now) }
+            localTokenTotals = Dictionary(uniqueKeysWithValues: adjacentDays.map { date in
+                let day = Ledger.day(date, in: localZone)
+                return (day, localDays[day]?.total ?? 0)
+            })
+        } else {
+            localTokenTotals = nil
+        }
         skippedRecords = ledger.skippedRecords
         source = .codexLocalRollout
         chatGPTSource = nil

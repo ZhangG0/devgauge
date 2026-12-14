@@ -25,6 +25,13 @@ import MonitorCore
     private var suspended = false
     let id: UUID
 
+    private var receiptRemovalFolders: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "receiptRemovalFolders") ?? []) }
+        set { UserDefaults.standard.set(newValue.sorted(), forKey: "receiptRemovalFolders") }
+    }
+
+    var hasPendingReceiptRemoval: Bool { !receiptRemovalFolders.isEmpty }
+
     init() {
         let defaults = UserDefaults.standard
         id = defaults.string(forKey: "deviceID").flatMap(UUID.init(uuidString:)) ?? UUID()
@@ -90,6 +97,10 @@ import MonitorCore
     private func loadReceiptSharing() {
         receiptFingerprint = nil
         guard let folder else { receiptSharing = .off; return }
+        if receiptRemovalFolders.contains(folder.standardizedFileURL.path) {
+            receiptSharing = .removalPending
+            return
+        }
         do {
             let store = try LocalStore.directory()
             let consent = try SharedUsageSync.load(folder: folder, store: store)
@@ -129,6 +140,8 @@ import MonitorCore
         guard let folder, !receiptSettingsBusy else { return false }
         guard receiptSharing != .off else { return true }
         receiptSettingsBusy = true
+        let folderPath = folder.standardizedFileURL.path
+        receiptRemovalFolders.insert(folderPath)
         receiptSharing = .removalPending
         sharedUsage = nil
         defer { receiptSettingsBusy = false }
@@ -139,6 +152,7 @@ import MonitorCore
                 try await Task.detached(priority: .utility) {
                     try SharedUsageSync.disable(folder: folder, store: LocalStore.directory())
                 }.value
+                receiptRemovalFolders.remove(folderPath)
                 receiptSharing = .off
                 receiptFingerprint = nil
                 receiptSyncError = false
@@ -152,12 +166,9 @@ import MonitorCore
     }
 
     func stopSharing(model: Model, removeLocalSnapshot: Bool) async {
-        guard let folder, !receiptSettingsBusy else { return }
-        if !(await disableReceipts()) {
-            // Leave the disabled consent available for a cleanup retry if this folder is selected again.
-            let cleanupPending = try? SharedUsageSync.load(folder: folder, store: LocalStore.directory())?.removalPending
-            guard cleanupPending == true else { return }
-        }
+        guard folder != nil, !receiptSettingsBusy else { return }
+        stop()
+        await disableReceipts()
         configure(nil, model: model, removeLocalSnapshot: removeLocalSnapshot)
     }
 
@@ -366,8 +377,13 @@ struct DevicesView: View {
                     .foregroundStyle(.secondary)
             }
             if group.folder == nil {
-                Text("Use the same private iCloud Drive folder on each Mac. Sharing is off.")
-                    .foregroundStyle(.secondary)
+                if group.hasPendingReceiptRemoval {
+                    Text("Sharing is off. Some receipt files may remain. Reopen the same folder to retry removal.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Choose the same private shared folder on each Mac. Sharing is off.")
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 sharedUsageControls
                 Divider()
@@ -485,16 +501,7 @@ struct DevicesView: View {
             HStack {
                 Text(String(device.id.uuidString.prefix(8))).monospaced()
                 if let type = device.deviceType { Text(type) }
-                switch device.status(at: now) {
-                case .current:
-                    if peer.lastKnown { Label("Last known", systemImage: "clock") }
-                    else { Label("Online", systemImage: "checkmark.circle") }
-                case .stale: Label("Stale", systemImage: "clock")
-                case .offline: Label("Offline", systemImage: "minus.circle")
-                }
-                if peer.lastKnown && device.status(at: now) != .current {
-                    Text("Last known")
-                }
+                DevicePeerStatus(peer: peer, now: now)
                 Text(device.date, style: .relative)
             }.font(.caption).foregroundStyle(.secondary)
             if let state = device.codexCollection {
@@ -545,6 +552,25 @@ struct DevicesView: View {
     }
 }
 
+struct DevicePeerStatus: View {
+    let peer: DevicePeer
+    let now: Date
+
+    var body: some View {
+        let status = peer.snapshot.status(at: now)
+        switch status {
+        case .current:
+            if peer.lastKnown { Label("Last known", systemImage: "clock") }
+            else { Label("Online", systemImage: "checkmark.circle") }
+        case .stale:
+            Label("Stale", systemImage: "clock")
+        case .offline:
+            Label("Offline", systemImage: "minus.circle")
+        }
+        if peer.lastKnown && status != .current { Text("Last known") }
+    }
+}
+
 struct QuotaView: View {
     @ObservedObject var model: Model
 
@@ -553,11 +579,11 @@ struct QuotaView: View {
             HStack {
                 Text("Codex subscription").font(.headline)
                 Spacer()
-                Button(model.quotaBusy ? "Checking…" : "Refresh Limits") { Task { await model.refreshQuota() } }
+                Button(model.quotaBusy ? "Checking…" : "Check Remaining Quota") { Task { await model.refreshQuota() } }
                     .disabled(model.quotaBusy || model.codexRunning || model.codexChecking || model.codexSigningIn)
             }
             if model.quotaError {
-                Label("Could not refresh limits. Check sign-in and retry.", systemImage: "exclamationmark.circle")
+                Label("Could not check remaining quota. Check sign-in and retry.", systemImage: "exclamationmark.circle")
                     .foregroundStyle(.secondary)
             }
             if let overview = model.quota { SubscriptionQuotaRows(overview: overview) }
@@ -568,45 +594,106 @@ struct QuotaView: View {
 struct SubscriptionQuotaRows: View {
     let overview: SubscriptionQuota
 
-    private func duration(_ minutes: Int?) -> String {
-        guard let minutes else { return String(localized: "Window") }
-        let formatter = DateComponentsFormatter()
-        formatter.allowedUnits = [.day, .hour, .minute]
-        formatter.unitsStyle = .short
-        return formatter.string(from: Double(minutes) * 60) ?? String(localized: "Window")
+    private var planName: String? {
+        overview.plan.map { $0.lowercased() == "prolite" ? "Pro Lite" : $0 }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let plan = overview.plan { Text("Plan: \(plan)") }
-            Text("Last checked \(overview.fetchedAt, format: .dateTime.month().day().hour().minute())")
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 12) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { metadata }
+                VStack(alignment: .leading, spacing: 3) { metadata }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
             ForEach(overview.buckets) { bucket in
-                if bucket.windows.isEmpty {
-                    LabeledContent(bucket.label ?? bucket.id) { Text("Unlimited") }
-                } else {
-                    Text(bucket.label ?? bucket.id).fontWeight(.medium)
-                    ForEach(bucket.windows) { window in
-                        LabeledContent {
-                            VStack(alignment: .trailing) {
-                                let used = (window.usedPercent / 100).formatted(.percent.precision(.fractionLength(0...1)))
-                                let left = (window.remaining / 100).formatted(.percent.precision(.fractionLength(0...1)))
-                                Text("\(used) used · \(left) remaining").monospacedDigit()
-                                if let reset = window.reset {
-                                    Text(reset, format: .dateTime.month().day().hour().minute())
-                                        .foregroundStyle(.secondary)
-                                    TimelineView(.periodic(from: .now, by: 60)) { timeline in
-                                        if reset > timeline.date {
-                                            Text("Resets \(reset, style: .relative)").foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
+                VStack(alignment: .leading, spacing: 8) {
+                    if overview.buckets.count > 1 || bucket.label != nil {
+                        Text(bucket.label ?? bucket.id)
+                            .font(.subheadline.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    if bucket.windows.isEmpty {
+                        Label("Unlimited", systemImage: "infinity")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+                    } else if bucket.windows.count == 1, let window = bucket.windows.first {
+                        QuotaWindowCard(window: window)
+                    } else {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: 2),
+                                  spacing: 10) {
+                            ForEach(bucket.windows) { window in
+                                QuotaWindowCard(window: window)
                             }
-                        } label: { Text(duration(window.windowDurationMins)) }
+                        }
                     }
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    @ViewBuilder private var metadata: some View {
+        if let planName { Text("Plan: \(planName)") }
+        let checked = overview.fetchedAt.formatted(.dateTime.month().day().hour().minute())
+        Text("Last checked \(checked)")
+    }
+}
+
+private struct QuotaWindowCard: View {
+    let window: QuotaWindow
+
+    var body: some View {
+        let used = (window.usedPercent / 100).formatted(.percent.precision(.fractionLength(0...1)))
+        let left = (window.remaining / 100).formatted(.percent.precision(.fractionLength(0...1)))
+        VStack(alignment: .leading, spacing: 8) {
+            Text(quotaWindowDuration(window.windowDurationMins))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(left).font(.title2.weight(.semibold)).monospacedDigit()
+                Text("Remaining").font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 2)
+                Text("Used \(used)").font(.caption).foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.18))
+                    Capsule().fill(Color.accentColor)
+                        .frame(width: geometry.size.width * min(1, max(0, window.remaining / 100)))
+                }
+            }
+            .frame(height: 5)
+            .accessibilityHidden(true)
+            if let reset = window.reset {
+                let resetTime = reset.formatted(.dateTime.month().day().hour().minute())
+                TimelineView(.periodic(from: .now, by: 60)) { timeline in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label { Text("Resets at \(resetTime)") } icon: { Image(systemName: "clock") }
+                        if reset > timeline.date {
+                            let formatter = RelativeDateTimeFormatter()
+                            let remaining = formatter.localizedString(for: reset, relativeTo: timeline.date)
+                            Text("Resets \(remaining)")
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+func quotaWindowDuration(_ minutes: Int?) -> String {
+    guard let minutes else { return String(localized: "Window") }
+    let formatter = DateComponentsFormatter()
+    formatter.allowedUnits = [.day, .hour, .minute]
+    formatter.unitsStyle = .short
+    return formatter.string(from: Double(minutes) * 60) ?? String(localized: "Window")
 }
 #endif

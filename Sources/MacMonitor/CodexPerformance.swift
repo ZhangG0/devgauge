@@ -46,8 +46,8 @@ struct CodexPerformance: View {
                 Spacer()
                 if model.codexSignedIn {
                     Text("Signed in").font(.caption).foregroundStyle(.secondary)
-                    Button(model.codexRunning ? "Testing…" : "Run Test…") { showTest = true }
-                        .disabled(model.codexRunning || model.networkRunning)
+                    Button(model.codexRunningAutomatically ? "Testing automatically…" : model.codexRunning ? "Testing…" : "Run Test…") { showTest = true }
+                        .disabled(model.codexRunning || model.networkRunning || model.quotaBusy)
                 } else if model.codexSigningIn {
                     Button("Cancel Sign-In") { model.cancelCodexLogin() }
                 } else {
@@ -81,6 +81,10 @@ struct CodexPerformance: View {
             if let result = model.codex {
                 Text("\(result.model ?? "Unknown model") · \(number(result.durationSeconds, " s", digits: 1)) · \(result.date.formatted(date: .abbreviated, time: .shortened))")
                     .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                if let tokens = result.totalModelTokens {
+                    LabeledContent("Last test Token use", value: tokens.formatted())
+                        .font(.caption)
+                }
             }
             if let error = model.codexError { Text(error).font(.caption).foregroundStyle(.orange) }
 
@@ -108,7 +112,7 @@ struct CodexPerformance: View {
                     .chartYAxisLabel(metric.unit)
                     .frame(height: 155)
                 }
-                Text("These are manual test samples from the past seven days. Compare similar models and use the Network page to inspect connection conditions.")
+                Text("These are test samples from the past seven days. Compare similar models and use the Network page to inspect connection conditions.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if model.codexSignedIn {
@@ -125,7 +129,10 @@ struct CodexPerformance: View {
             Text("This sends one synthetic prompt and may consume subscription quota.")
         }
         .onChange(of: model.codexDeviceCode?.userCode) { copiedDeviceCode = false }
-        .task { await model.refreshCodexAccount() }
+        .task {
+            if !model.codexSignedIn { await model.refreshCodexAccount() }
+            if model.codexSignedIn { await model.refreshQuotaIfNeeded() }
+        }
     }
 
     private func percentile(_ sorted: [Double], _ fraction: Double) -> String {
