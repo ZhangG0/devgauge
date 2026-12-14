@@ -37,6 +37,29 @@ final class CollectorTests: XCTestCase {
         XCTAssertEqual(restored.uploadBytesPerSecond, 200)
     }
 
+    func testTrafficRebasesReconnectedLinkWithoutLosingOtherInterfaceTraffic() throws {
+        var sampler = TrafficSampler()
+        XCTAssertNil(sampler.sample(counters: [
+            "en0": .init(index: 1, received: 5_000, sent: 2_000, linkChange: 100),
+            "en1": .init(index: 2, received: 1_000, sent: 500, linkChange: 90)
+        ], time: 1))
+
+        // The reconnected interface kept its name, index and increasing byte counters.
+        let reconnected = try XCTUnwrap(sampler.sample(counters: [
+            "en0": .init(index: 1, received: 50_000, sent: 20_000, linkChange: 101),
+            "en1": .init(index: 2, received: 1_200, sent: 550, linkChange: 90)
+        ], time: 2))
+        XCTAssertEqual(reconnected.downloadBytesPerSecond, 200)
+        XCTAssertEqual(reconnected.uploadBytesPerSecond, 50)
+
+        let stable = try XCTUnwrap(sampler.sample(counters: [
+            "en0": .init(index: 1, received: 50_800, sent: 20_600, linkChange: 101),
+            "en1": .init(index: 2, received: 1_400, sent: 650, linkChange: 90)
+        ], time: 4))
+        XCTAssertEqual(stable.downloadBytesPerSecond, 500)
+        XCTAssertEqual(stable.uploadBytesPerSecond, 350)
+    }
+
     func testNetworkReturnsPartialResultsAndRetriesTransientProbes() async throws {
         var latencyAttempts = 0
         var downloadAttempts: [Int] = []
