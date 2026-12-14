@@ -35,6 +35,7 @@ struct Dashboard: View {
 
     @ObservedObject var model: Model
     @ObservedObject var group: DeviceGroup
+    @State private var stackOverviewSummaries = false
 
     var body: some View {
         NavigationSplitView {
@@ -68,21 +69,25 @@ struct Dashboard: View {
     private var overview: some View {
         VStack(alignment: .leading, spacing: 20) {
             SystemReadings(model: model)
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 12) {
-                    trafficSummary.frame(minWidth: 175, maxWidth: .infinity)
-                    usageSummary.frame(minWidth: 248, maxWidth: .infinity)
-                }
+            if stackOverviewSummaries {
                 VStack(spacing: 12) {
                     trafficSummary
                     usageSummary
+                }
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    trafficSummary.frame(minWidth: 175, maxWidth: .infinity)
+                    usageSummary.frame(minWidth: 248, maxWidth: .infinity)
                 }
             }
             if group.folder != nil {
                 peerOverview
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: Bool.self) { geometry in
+            geometry.size.width < 175 + 248 + 12
+        } action: { stackOverviewSummaries = $0 }
     }
 
     private var peerOverview: some View {
@@ -316,6 +321,7 @@ private struct PeerOverviewCard: View {
 
 struct SystemReadings: View {
     @ObservedObject var model: Model
+    @State private var compactTiles = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -334,16 +340,17 @@ struct SystemReadings: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            ViewThatFits(in: .horizontal) {
+            if compactTiles {
+                VStack(spacing: 10) {
+                    HStack(spacing: 10) { cpu; gpu }
+                    HStack(spacing: 10) { memory; disk }
+                }
+            } else {
                 HStack(spacing: 10) {
                     cpu.frame(minWidth: 122)
                     gpu.frame(minWidth: 122)
                     memory.frame(minWidth: 122)
                     disk.frame(minWidth: 122)
-                }
-                VStack(spacing: 10) {
-                    HStack(spacing: 10) { cpu; gpu }
-                    HStack(spacing: 10) { memory; disk }
                 }
             }
             if let temperature = model.hardware?.temp?.cpu_temp_avg {
@@ -357,6 +364,10 @@ struct SystemReadings: View {
             }
             HardwareNotices(model: model)
         }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: Bool.self) { geometry in
+            geometry.size.width < 4 * 122 + 3 * 10
+        } action: { compactTiles = $0 }
     }
 
     private var cpu: some View {
