@@ -24,4 +24,8 @@ The connector boundary is the read-only quota provider. A future connector needs
 | Cursor | Personal entitlement unavailable | Team usage and spending are documented via the Admin API with an administrator-issued key. That data source covers organizational consumption. [Teams documentation](https://prod.cursor.com/docs/account/teams/pricing), [Admin API](https://cursor.com/docs/account/teams/admin-api) |
 | GitHub Copilot | Optional read-only SDK connector | Mac Monitor uses `account.getQuota` with a user-selected official SDK and CLI. The official runtime completed a live read that returned no buckets on the test Mac. A live account that returns displayable quota is still needed. [SDK usage and billing](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing) |
 
-Passive measurements of everyday AI turns are planned only for sources that expose independently attributable timestamps and visible token counts. The current benchmark uses an explicitly requested synthetic turn.
+### Measuring ordinary turns
+
+The official Codex App Server streams visible text deltas and usage updates while a turn runs. A consenting integration could measure ordinary turns if its client observes the request and the first and last visible deltas, and can attribute the output count to the same turn. Mac Monitor's separate client uses this stream for its manually started synthetic benchmark. [Codex App Server event documentation](https://learn.chatgpt.com/docs/app-server)
+
+The local rollout importer reads usage records and terminal events. Its supported records lack the client-observed first and last visible delta timings. A passive integration remains deferred until an opt-in source provides those timings and an attributable visible output count for the same turn. The local ledger continues to provide usage totals for ordinary turns.
