@@ -30,6 +30,11 @@ public struct SubscriptionQuota: Sendable {
     public let plan: String?
     public let fetchedAt: Date
     public let buckets: [QuotaBucket]
+
+    public func codexWindows(at now: Date) -> [QuotaWindow] {
+        let bucket = buckets.first { $0.id == "codex" } ?? (buckets.count == 1 ? buckets.first : nil)
+        return bucket?.windows.filter { $0.reset.map { $0 > now } ?? true } ?? []
+    }
 }
 
 public protocol QuotaProvider: Sendable {

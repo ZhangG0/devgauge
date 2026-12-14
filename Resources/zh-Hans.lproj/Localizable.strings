@@ -63,7 +63,13 @@
 "Measured success rate" = "测速成功率";
 "First Token · P50 / P95" = "首 Token · P50 / P95";
 "First visible Token (ms)" = "首个可见 Token（毫秒）";
-"These are manual test samples from the past seven days. Compare similar models and use the Network page to inspect connection conditions." = "显示最近七天的手动测速样本。比较同类模型时，可在网络页检查连接状态。";
+"These are test samples from the past seven days. Compare similar models and use the Network page to inspect connection conditions." = "显示最近七天的测速样本。比较同类模型时，可在网络页检查连接状态。";
+"Testing automatically…" = "正在自动测速…";
+"Automatically test Codex speed" = "自动测量 Codex 速度";
+"When you open the panel or AI Performance, a test may send one synthetic prompt at most once every 24 hours and use subscription quota." = "打开菜单栏面板或 AI 性能页时，每 24 小时最多自动发送一条测速请求，可能消耗订阅额度。";
+"Last test Token use" = "上次测速用量";
+"Elevated" = "偏高";
+"Critical" = "严重";
 "Run a Codex performance test?" = "测试 Codex 响应性能？";
 "This sends one synthetic prompt and may consume subscription quota." = "测试会发送一条合成请求，可能消耗订阅额度。";
 "Codex subscription" = "Codex 订阅额度";

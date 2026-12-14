@@ -15,6 +15,8 @@ import MonitorCore
         return usage
     }
     @Published var hardware: Hardware?
+    private(set) var cpuLoad = SustainedHardwareLoad()
+    private(set) var gpuLoad = SustainedHardwareLoad()
     @Published var traffic: Traffic?
     private var trafficSampler = TrafficSampler()
     @Published var disk: String = "—"
@@ -42,6 +44,11 @@ import MonitorCore
     @Published private(set) var quotaError = false
     @Published var codex: CodexResult?
     @Published var codexRunning = false
+    private(set) var codexRunningAutomatically = false
+    @Published var automaticCodexTests = UserDefaults.standard.object(forKey: "automaticCodexTests") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(automaticCodexTests, forKey: "automaticCodexTests") }
+    }
+    private var lastAutomaticCodexAttempt = UserDefaults.standard.object(forKey: "lastAutomaticCodexAttempt") as? Date
     @Published var codexError: String?
     @Published private(set) var codexSignedIn = false
     @Published private(set) var codexChecking = false
@@ -88,6 +95,8 @@ import MonitorCore
     func stopSampling() {
         trafficSampler = TrafficSampler()
         traffic = nil
+        cpuLoad = SustainedHardwareLoad()
+        gpuLoad = SustainedHardwareLoad()
         hardware = nil
         disk = "—"
         diskFree = nil
@@ -103,12 +112,17 @@ import MonitorCore
             do {
                 for try await sample in Collectors.hardwareStream(intervalMilliseconds: interval * 1000) {
                     guard !Task.isCancelled else { return }
+                    let uptime = ProcessInfo.processInfo.systemUptime
+                    cpuLoad.record(sample.cpu_active_ratio, at: uptime)
+                    gpuLoad.record(sample.gpu_active_ratio, at: uptime)
                     hardware = sample
                     sampledAt = Date()
                     if hardwareError { hardwareError = false }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
+                cpuLoad = SustainedHardwareLoad()
+                gpuLoad = SustainedHardwareLoad()
                 if hardware != nil { hardware = nil }
                 sampledAt = nil
                 if !hardwareError { hardwareError = true }
@@ -313,14 +327,26 @@ import MonitorCore
         }
     }
 
-    func benchmarkCodex() async {
-        guard codexSignedIn, !codexRunning, !networkRunning, !codexSigningIn, !quotaBusy else { return }
+    func benchmarkCodex(automatically: Bool = false) async {
+        guard !Task.isCancelled, codexSignedIn, !codexRunning, !networkRunning,
+              !codexChecking, !codexSigningIn, !quotaBusy else { return }
+        if automatically {
+            let now = Date()
+            let lastAttempt = [lastAutomaticCodexAttempt, failedCodexAttempts.last].compactMap { $0 }.max()
+            guard automaticCodexTests, !quotaError,
+                  CodexBenchmark.shouldRunAutomatically(now: now, latestSample: codex?.date,
+                                                        lastAttempt: lastAttempt, quota: quota) else { return }
+            lastAutomaticCodexAttempt = now
+            UserDefaults.standard.set(now, forKey: "lastAutomaticCodexAttempt")
+        }
+        codexRunningAutomatically = automatically
         codexRunning = true
         codexError = nil
         let job = Task { try await CodexBenchmark.runCancellable() }
         codexBenchmarkTask = job
         defer {
             codexBenchmarkTask = nil
+            codexRunningAutomatically = false
             codexRunning = false
         }
         do {
@@ -503,14 +529,16 @@ struct Panel: View {
             Grid(horizontalSpacing: 8, verticalSpacing: 8) {
                 GridRow {
                     metric("CPU", icon: "cpu", value: SystemReadings.ratio(hardware?.cpu_active_ratio),
-                           level: hardware?.cpu_active_ratio)
+                           level: hardware?.cpu_active_ratio, status: model.cpuLoad.status)
                     metric("GPU", icon: "square.stack.3d.up", value: SystemReadings.ratio(hardware?.gpu_active_ratio),
-                           level: hardware?.gpu_active_ratio)
+                           level: hardware?.gpu_active_ratio, status: model.gpuLoad.status)
                 }
                 GridRow {
                     metric("Memory", icon: "memorychip", value: SystemReadings.memoryValue(used: memory?.ram_usage, total: memory?.ram_total),
-                           level: memoryRatio)
-                    metric("Disk", icon: "internaldrive", value: model.disk, level: model.diskFreePercent)
+                           level: memoryRatio, status: .memory(pressure: memory?.pressure_level))
+                    metric("Disk available", icon: "internaldrive", value: model.availableDisk,
+                           level: model.diskFreePercent, status: .disk(free: model.diskFreePercent))
+                        .help(model.disk)
                 }
             }
             if let temperature = hardware?.temp?.cpu_temp_avg {
@@ -519,25 +547,19 @@ struct Panel: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
-            if model.hardwareError || (memory?.pressure_level ?? 0) >= 2 || !model.thermal.isEmpty {
-                HardwareNotices(model: model)
-            }
+            HardwareNotices(model: model)
         }
     }
 
-    private func metric(_ title: LocalizedStringKey, icon: String, value: String, level: Double?) -> some View {
+    private func metric(_ title: LocalizedStringKey, icon: String, value: String, level: Double?,
+                        status: HardwareStatus) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Label(title, systemImage: icon)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
+            HardwareReadingTitle(title: title, icon: icon, status: status)
             Text(value)
                 .font(.system(size: 16, weight: .semibold).monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-            ProgressView(value: level.map { min(max($0, 0), 1) } ?? 0)
-                .progressViewStyle(.linear)
-                .controlSize(.mini)
-                .accessibilityHidden(true)
+            HardwareReadingBar(level: level, status: status)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
@@ -614,7 +636,9 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: 3) {
             Label("Last AI speed test", systemImage: "bolt")
                 .font(.caption).foregroundStyle(.secondary)
-            if let sample = model.codex, sample.tokensPerSecond.isFinite, sample.tokensPerSecond >= 0 {
+            if model.codexRunningAutomatically {
+                Text("Testing automatically…").font(.caption).foregroundStyle(.secondary)
+            } else if let sample = model.codex, sample.tokensPerSecond.isFinite, sample.tokensPerSecond >= 0 {
                 Text(sample.tokensPerSecond.formatted(.number.precision(.fractionLength(1))) + " Token/s")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                 Text(sample.date, format: .dateTime.month().day().hour().minute())
@@ -627,9 +651,7 @@ struct Panel: View {
     }
 
     private var quotaSummary: some View {
-        let buckets = model.quota?.buckets ?? []
-        let bucket = buckets.first { $0.id == "codex" } ?? (buckets.count == 1 ? buckets.first : nil)
-        let windows = bucket?.windows.filter { $0.reset.map { $0 > Date() } ?? true } ?? []
+        let windows = model.quota?.codexWindows(at: Date()) ?? []
         return VStack(alignment: .leading, spacing: 3) {
             Label("Remaining quota", systemImage: "gauge.with.dots.needle.33percent")
                 .font(.caption).foregroundStyle(.secondary)
@@ -931,7 +953,11 @@ struct Panel: View {
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         if panel.isShown { startPanelDismissal(panel, anchor: button) }
         updateCollectors()
-        Task { [weak model] in await model?.refreshQuotaIfNeeded() }
+        Task { [weak model, weak panel] in
+            await model?.refreshQuotaIfNeeded()
+            guard panel?.isShown == true else { return }
+            await model?.benchmarkCodex(automatically: true)
+        }
     }
 
     private func startPanelDismissal(_ panel: NSPopover, anchor: NSStatusBarButton) {

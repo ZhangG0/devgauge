@@ -5,7 +5,7 @@
 Mac Monitor is a native macOS menu bar monitor for Apple silicon. Check CPU, GPU, memory, disk, live network traffic and today's OpenAI Codex token use in the popover. Open **Dashboard** for local AI coding usage, Codex subscription quota, response benchmarks and snapshots from your other Macs.
 
 - **AI Usage** reads local Codex CLI rollout logs. View daily trends, a yearly activity heatmap, cache hit rate and observed turn outcomes without an account or API key.
-- **AI Performance** shows service-reported Codex quota and runs a manual time-to-first-token and output-speed benchmark after confirmation.
+- **AI Performance** shows service-reported Codex quota and benchmarks time to first Token and visible output speed.
 - **Devices** displays each participating Mac's last known status using a private shared folder. Sharing and background hardware sampling are optional.
 - **Network** separates live interface traffic from an on-demand bandwidth and idle HTTP round-trip test.
 - **Settings** controls the menu bar metric, sampling intervals, open at login, opt-in alerts and local export.
@@ -35,7 +35,7 @@ Use the official Codex CLI in a standard Homebrew location or the CLI bundled wi
 
 The menu bar popover and AI Performance page check the remaining Codex quota when opened, reusing a result briefly across both views. **Check Remaining Quota** runs the same read-only query on demand. Both read `account/rateLimits/read` through the Codex App Server without starting a model turn. The dashboard shows the plan, buckets, windows, used and remaining percentages, reset times and last successful check as available. The result belongs to the signed-in account and stays in memory. Subscription limits come from the service. Local token totals describe only the files that Mac Monitor imported. [Codex App Server documentation](https://learn.chatgpt.com/docs/app-server)
 
-The optional benchmark sends one fixed synthetic prompt in a temporary Codex session and may consume subscription quota. First-Token latency measures the time from sending the turn request to receiving the first visible text delta. Estimated output speed divides the reported output count minus reasoning tokens by the time between the first and last visible deltas. End-to-end duration ends when the client receives turn completion. Compare recent samples from the same model alongside the Network readings. Endpoint and model differences limit what these measurements can diagnose.
+When you open the menu bar panel or AI Performance, Mac Monitor checks for a recent speed sample. With a signed-in Codex account and fresh quota above 10%, it can automatically run one test every 24 hours. A recent sample or failed attempt also delays the next automatic test. You can turn off automatic testing in Settings or start a manual test in AI Performance. Each benchmark sends one fixed synthetic prompt in a temporary Codex session and may consume subscription quota. First-Token latency measures the time from sending the turn request to receiving the first visible text delta. Estimated output speed divides the reported output count minus reasoning tokens by the time between the first and last visible deltas. End-to-end duration ends when the client receives turn completion. Compare recent samples from the same model alongside the Network readings. Endpoint and model differences limit what these measurements can diagnose.
 
 ### Optional GitHub Copilot limits
 

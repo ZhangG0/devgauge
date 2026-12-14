@@ -2,6 +2,49 @@ import XCTest
 @testable import MonitorCore
 
 final class OverviewTests: XCTestCase {
+    func testAutomaticCodexTestWaitsForCooldownAndFreshQuota() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let dayAgo = now.addingTimeInterval(-86_400)
+        let recent = now.addingTimeInterval(-86_399)
+        func quota(used: Int = 50, fetched: Date, reset: Date) throws -> SubscriptionQuota {
+            try CodexQuota.parse(["rateLimits": ["primary": [
+                "usedPercent": used, "resetsAt": Int(reset.timeIntervalSince1970)
+            ]]], now: fetched)
+        }
+        let future = now.addingTimeInterval(10_000)
+        let fresh = try quota(fetched: now, reset: future)
+        XCTAssertTrue(CodexBenchmark.shouldRunAutomatically(now: now, latestSample: dayAgo, lastAttempt: dayAgo, quota: fresh))
+        XCTAssertFalse(CodexBenchmark.shouldRunAutomatically(now: now, latestSample: recent, lastAttempt: nil, quota: fresh))
+        XCTAssertFalse(CodexBenchmark.shouldRunAutomatically(now: now, latestSample: nil, lastAttempt: recent, quota: fresh))
+        for blockedQuota in [
+            nil,
+            try quota(used: 90, fetched: now, reset: future),
+            try quota(fetched: now, reset: now),
+            try quota(fetched: now.addingTimeInterval(-61), reset: future)
+        ] {
+            XCTAssertFalse(CodexBenchmark.shouldRunAutomatically(now: now, latestSample: nil, lastAttempt: nil, quota: blockedQuota))
+        }
+    }
+
+    func testHardwareStatusRequiresSustainedCPULoadAndUsesPressureAndFreeSpace() {
+        var load = SustainedHardwareLoad()
+        load.record(0.98, at: 0)
+        load.record(0.60, at: 1)
+        XCTAssertEqual(load.status, .normal)
+        load.record(0.98, at: 2)
+        load.record(0.91, at: 4)
+        load.record(0.98, at: 7)
+        XCTAssertEqual(load.status, .elevated)
+        load.record(0.98, at: 12)
+        XCTAssertEqual(load.status, .critical)
+        load.record(nil, at: 13)
+        XCTAssertEqual(load.status, .unavailable)
+        XCTAssertEqual(HardwareStatus.memory(pressure: 0), .normal)
+        XCTAssertEqual(HardwareStatus.memory(pressure: 2), .critical)
+        XCTAssertEqual(HardwareStatus.disk(free: 0.10), .elevated)
+        XCTAssertEqual(HardwareStatus.disk(free: 0.05), .critical)
+    }
+
     func testQuotaUsesDynamicBucketsAndDoesNotInventMissingLimits() throws {
         let quota = try CodexQuota.parse([
             "rateLimits": ["primary": ["usedPercent": 0]],

@@ -1,6 +1,6 @@
 # Roadmap
 
-Mac Monitor currently focuses on local Codex usage, official Codex quota and manual benchmarks, Apple silicon monitoring and private folder-based device snapshots. The items below describe future work and integration limits.
+Mac Monitor currently focuses on local Codex usage, official Codex quota and response benchmarks, Apple silicon monitoring and private folder-based device snapshots. The items below describe future work and integration limits.
 
 ## Data and multi-Mac
 
@@ -17,7 +17,7 @@ The connector boundary is the read-only quota provider. A future connector needs
 
 | Service | Mac Monitor coverage | Official data access and integration status |
 | --- | --- | --- |
-| OpenAI Codex | Local rollout totals, account quota and manual response benchmark | The official Codex App Server supports a managed sign-in, `account/rateLimits/read` and temporary streaming turns. [App Server](https://learn.chatgpt.com/docs/app-server) |
+| OpenAI Codex | Local rollout totals, account quota and response benchmark | The official Codex App Server supports a managed sign-in, `account/rateLimits/read` and temporary streaming turns. [App Server](https://learn.chatgpt.com/docs/app-server) |
 | ChatGPT | No separate personal chat integration | Supported plans are moving to a shared agentic usage allowance. The Codex-connected balance applies to the service bucket returned for the authorized account. Separate personal ChatGPT conversation limits are outside current coverage. [OpenAI Help](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-usage-limits) |
 | Claude Code | Pending a suitable connector | An authorized CLI session can display `/usage`. Official, opt-in OpenTelemetry supports usage and performance events. Integration needs an explicitly enabled source scoped to the data the user chooses to share. [Usage and costs](https://code.claude.com/docs/en/costs#using-the-usage-command), [monitoring](https://code.claude.com/docs/en/monitoring-usage), [applicable terms](https://code.claude.com/docs/en/legal-and-compliance) |
 | Gemini CLI | Pending a suitable connector | `/stats model` displays model usage and quota inside the CLI. OpenTelemetry is opt-in. The quota view is an interactive CLI command. [Commands](https://geminicli.com/docs/reference/commands/#stats), [telemetry](https://geminicli.com/docs/cli/telemetry/) |
@@ -26,6 +26,6 @@ The connector boundary is the read-only quota provider. A future connector needs
 
 ### Measuring ordinary turns
 
-The official Codex App Server streams visible text deltas and usage updates while a turn runs. A consenting integration could measure ordinary turns if its client observes the request and the first and last visible deltas, and can attribute the output count to the same turn. Mac Monitor's separate client uses this stream for its manually started synthetic benchmark. [Codex App Server event documentation](https://learn.chatgpt.com/docs/app-server)
+The official Codex App Server streams visible text deltas and usage updates while a turn runs. A consenting integration could measure ordinary turns if its client observes the request and the first and last visible deltas, and can attribute the output count to the same turn. Mac Monitor's separate client uses this stream for synthetic benchmarks triggered on demand or when an eligible view opens. [Codex App Server event documentation](https://learn.chatgpt.com/docs/app-server)
 
 The local rollout importer reads usage records and terminal events. Its supported records lack the client-observed first and last visible delta timings. A passive integration remains deferred until an opt-in source provides those timings and an attributable visible output count for the same turn. The local ledger continues to provide usage totals for ordinary turns.

@@ -23,6 +23,16 @@ public struct CodexDeviceCode: Sendable {
 
 /// The CLI owns its dedicated profile and Keychain authorization. Only local stdio is used.
 public enum CodexBenchmark {
+    public static func shouldRunAutomatically(now: Date, latestSample: Date?, lastAttempt: Date?,
+                                              quota: SubscriptionQuota?) -> Bool {
+        let recentCutoff = now.addingTimeInterval(-24 * 60 * 60)
+        if let latestSample, latestSample > recentCutoff { return false }
+        if let lastAttempt, lastAttempt > recentCutoff { return false }
+        guard let quota, (0...60).contains(now.timeIntervalSince(quota.fetchedAt)) else { return false }
+        let windows = quota.codexWindows(at: now)
+        return !windows.isEmpty && windows.allSatisfy { $0.remaining > 10 }
+    }
+
     private static let executables = [
         "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
         "/opt/homebrew/bin/codex",

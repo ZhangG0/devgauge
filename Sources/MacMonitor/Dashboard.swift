@@ -373,11 +373,13 @@ struct SystemReadings: View {
     }
 
     private var cpu: some View {
-        tile("CPU", icon: "cpu", value: Self.ratio(model.hardware?.cpu_active_ratio), level: model.hardware?.cpu_active_ratio)
+        tile("CPU", icon: "cpu", value: Self.ratio(model.hardware?.cpu_active_ratio),
+             level: model.hardware?.cpu_active_ratio, status: model.cpuLoad.status)
     }
 
     private var gpu: some View {
-        tile("GPU", icon: "square.stack.3d.up", value: Self.ratio(model.hardware?.gpu_active_ratio), level: model.hardware?.gpu_active_ratio)
+        tile("GPU", icon: "square.stack.3d.up", value: Self.ratio(model.hardware?.gpu_active_ratio),
+             level: model.hardware?.gpu_active_ratio, status: model.gpuLoad.status)
     }
 
     private var memory: some View {
@@ -386,34 +388,25 @@ struct SystemReadings: View {
             guard let used = value.ram_usage, let total = value.ram_total, total > 0 else { return nil }
             return used / total
         }
-        return tile("Memory", icon: "memorychip", value: Self.memoryValue(used: reading?.ram_usage, total: reading?.ram_total), level: level)
+        return tile("Memory", icon: "memorychip", value: Self.memoryValue(used: reading?.ram_usage, total: reading?.ram_total),
+                    level: level, status: .memory(pressure: reading?.pressure_level))
     }
 
     private var disk: some View {
-        tile("Disk available", icon: "internaldrive", value: model.availableDisk, level: model.diskFreePercent)
+        tile("Disk available", icon: "internaldrive", value: model.availableDisk,
+             level: model.diskFreePercent, status: .disk(free: model.diskFreePercent))
             .help(model.disk)
     }
 
-    private func tile(_ title: LocalizedStringKey, icon: String, value: String, level: Double?) -> some View {
+    private func tile(_ title: LocalizedStringKey, icon: String, value: String, level: Double?,
+                      status: HardwareStatus) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            Label(title, systemImage: icon)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
+            HardwareReadingTitle(title: title, icon: icon, status: status)
             Text(value)
                 .font(.title3.weight(.semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.72)
-            GeometryReader { proxy in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.primary.opacity(0.09))
-                    if let level, level.isFinite {
-                        Capsule().fill(Color.accentColor)
-                            .frame(width: proxy.size.width * min(1, max(0, level)))
-                    }
-                }
-            }
-            .frame(height: 4)
-            .accessibilityHidden(true)
+            HardwareReadingBar(level: level, status: status)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -432,12 +425,61 @@ struct SystemReadings: View {
     }
 }
 
+private extension HardwareStatus {
+    var tint: Color {
+        switch self {
+        case .unavailable: .gray
+        case .normal: .blue
+        case .elevated: .orange
+        case .critical: .red
+        }
+    }
+}
+
+struct HardwareReadingTitle: View {
+    let title: LocalizedStringKey
+    let icon: String
+    let status: HardwareStatus
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Label(title, systemImage: icon)
+                .foregroundStyle(.secondary)
+            if status == .elevated || status == .critical {
+                Image(systemName: status == .critical ? "exclamationmark.octagon.fill" : "exclamationmark.triangle")
+                    .foregroundStyle(status.tint)
+                    .accessibilityLabel(status == .critical ? Text("Critical") : Text("Elevated"))
+            }
+        }
+        .font(.caption.weight(.medium))
+    }
+}
+
+struct HardwareReadingBar: View {
+    let level: Double?
+    let status: HardwareStatus
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(.primary.opacity(0.09))
+                if let level, level.isFinite {
+                    Capsule().fill(status.tint)
+                        .frame(width: proxy.size.width * min(1, max(0, level)))
+                }
+            }
+        }
+        .frame(height: 4)
+        .accessibilityHidden(true)
+    }
+}
+
 struct HardwareNotices: View {
     @ObservedObject var model: Model
 
     var body: some View {
         Group {
-            if let pressure = model.hardware?.memory?.pressure_level, pressure >= 2 {
+            if let pressure = model.hardware?.memory?.pressure_level, pressure >= 1 {
                 Label("Elevated memory pressure", systemImage: "exclamationmark.circle")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -635,6 +677,15 @@ struct DashboardSettings: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 6)
+            }
+            GroupBox("AI Performance") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Automatically test Codex speed", isOn: $model.automaticCodexTests)
+                    Text("When you open the panel or AI Performance, a test may send one synthetic prompt at most once every 24 hours and use subscription quota.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
             }
         }
         .frame(maxWidth: 590, alignment: .leading)
