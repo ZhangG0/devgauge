@@ -132,7 +132,6 @@ struct CodexPerformance: View {
         .task {
             if !model.codexSignedIn { await model.refreshCodexAccount() }
             if model.codexSignedIn { await model.refreshQuotaIfNeeded() }
-            await model.benchmarkCodex(automatically: true)
         }
     }
 

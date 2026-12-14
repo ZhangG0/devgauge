@@ -327,15 +327,30 @@ import MonitorCore
         }
     }
 
+    private var latestCodexAttempt: Date? {
+        [lastAutomaticCodexAttempt, failedCodexAttempts.last].compactMap { $0 }.max()
+    }
+
+    func refreshAutomaticCodexSample() async -> TimeInterval {
+        let interval = CodexBenchmark.automaticInterval
+        guard !Task.isCancelled, automaticCodexTests else { return interval }
+        let delay = CodexBenchmark.automaticDelay(now: Date(), latestSample: codex?.date, lastAttempt: latestCodexAttempt)
+        if delay > 0 { return delay }
+        if codexRunning || networkRunning || codexChecking || codexSigningIn || quotaBusy { return 60 }
+        await refreshQuotaIfNeeded()
+        if quotaBusy { return 60 }
+        await benchmarkCodex(automatically: true)
+        return interval
+    }
+
     func benchmarkCodex(automatically: Bool = false) async {
         guard !Task.isCancelled, codexSignedIn, !codexRunning, !networkRunning,
               !codexChecking, !codexSigningIn, !quotaBusy else { return }
         if automatically {
             let now = Date()
-            let lastAttempt = [lastAutomaticCodexAttempt, failedCodexAttempts.last].compactMap { $0 }.max()
             guard automaticCodexTests, !quotaError,
                   CodexBenchmark.shouldRunAutomatically(now: now, latestSample: codex?.date,
-                                                        lastAttempt: lastAttempt, quota: quota) else { return }
+                                                        lastAttempt: latestCodexAttempt, quota: quota) else { return }
             lastAutomaticCodexAttempt = now
             UserDefaults.standard.set(now, forKey: "lastAutomaticCodexAttempt")
         }
@@ -380,6 +395,10 @@ import MonitorCore
         codexAccountTask?.cancel()
         codexBenchmarkTask?.cancel()
         codexQuotaTask?.cancel()
+    }
+
+    func cancelAutomaticCodexTest() {
+        if codexRunningAutomatically { codexBenchmarkTask?.cancel() }
     }
 
     func clearUsage() async throws {
@@ -641,8 +660,6 @@ struct Panel: View {
             } else if let sample = model.codex, sample.tokensPerSecond.isFinite, sample.tokensPerSecond >= 0 {
                 Text(sample.tokensPerSecond.formatted(.number.precision(.fractionLength(1))) + " Token/s")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
-                Text(sample.date, format: .dateTime.month().day().hour().minute())
-                    .font(.caption2).foregroundStyle(.secondary)
             } else {
                 Text("No speed test yet").font(.caption).foregroundStyle(.secondary)
             }
@@ -666,9 +683,6 @@ struct Panel: View {
                 }
                 if model.quotaError {
                     Text("Last known").font(.caption2).foregroundStyle(.secondary)
-                } else if let fetched = model.quota?.fetchedAt {
-                    Text(fetched, format: .dateTime.month().day().hour().minute())
-                        .font(.caption2).foregroundStyle(.secondary)
                 }
             } else if model.quotaBusy {
                 Text("Checking…").font(.caption).foregroundStyle(.secondary)
@@ -694,6 +708,7 @@ struct Panel: View {
     private var usageRefresh: Task<Void, Never>?
     private var sampling: Task<Void, Never>?
     private var localMetrics: Task<Void, Never>?
+    private var automaticCodexSchedule: Task<Void, Never>?
     private var statusMenuMonitor: Any?
     private var dashboardWindow: NSWindow?
     private var dashboardRequested = false
@@ -719,6 +734,10 @@ struct Panel: View {
             return nil
         }
         model.restoreBenchmarks()
+        model.$automaticCodexTests
+            .receive(on: RunLoop.main)
+            .sink { [weak self] enabled in self?.updateAutomaticCodexSchedule(enabled: enabled) }
+            .store(in: &preferences)
         updateCollectors()
         model.group.start(model)
         alerts.start()
@@ -766,6 +785,7 @@ struct Panel: View {
         usageRefresh?.cancel()
         usageRefresh = nil
         localMetrics?.cancel()
+        automaticCodexSchedule?.cancel()
         localMetrics = nil
         sampling?.cancel()
         model.setUsageActive(false)
@@ -804,6 +824,7 @@ struct Panel: View {
         wakeCheck?.cancel()
         wakeCheck = nil
         isSuspended = true
+        updateAutomaticCodexSchedule(enabled: model.automaticCodexTests)
         panel?.close()
         model.group.suspend(true, model: model)
         updateCollectors()
@@ -827,6 +848,7 @@ struct Panel: View {
         wakeCheck?.cancel()
         wakeCheck = nil
         isSuspended = false
+        updateAutomaticCodexSchedule(enabled: model.automaticCodexTests)
         model.group.suspend(false, model: model)
         if dashboardRequested, dashboardWindow?.isVisible != true, dashboardWindow?.isMiniaturized != true {
             // Restore a system-dismissed Dashboard without taking keyboard focus.
@@ -922,6 +944,22 @@ struct Panel: View {
         }
     }
 
+    private func updateAutomaticCodexSchedule(enabled: Bool) {
+        guard enabled, !isSuspended else {
+            automaticCodexSchedule?.cancel()
+            automaticCodexSchedule = nil
+            model.cancelAutomaticCodexTest()
+            return
+        }
+        guard automaticCodexSchedule == nil else { return }
+        automaticCodexSchedule = Task { [weak model] in
+            while !Task.isCancelled, let model {
+                let delay = await model.refreshAutomaticCodexSample()
+                try? await Task.sleep(for: .seconds(delay))
+            }
+        }
+    }
+
     @objc private func togglePanel() {
         if let panel, panel.isShown {
             panel.performClose(nil)
@@ -953,11 +991,7 @@ struct Panel: View {
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         if panel.isShown { startPanelDismissal(panel, anchor: button) }
         updateCollectors()
-        Task { [weak model, weak panel] in
-            await model?.refreshQuotaIfNeeded()
-            guard panel?.isShown == true else { return }
-            await model?.benchmarkCodex(automatically: true)
-        }
+        Task { [weak model] in await model?.refreshQuotaIfNeeded() }
     }
 
     private func startPanelDismissal(_ panel: NSPopover, anchor: NSStatusBarButton) {

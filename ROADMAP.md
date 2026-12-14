@@ -26,6 +26,6 @@ The connector boundary is the read-only quota provider. A future connector needs
 
 ### Measuring ordinary turns
 
-The official Codex App Server streams visible text deltas and usage updates while a turn runs. A consenting integration could measure ordinary turns if its client observes the request and the first and last visible deltas, and can attribute the output count to the same turn. Mac Monitor's separate client uses this stream for synthetic benchmarks triggered on demand or when an eligible view opens. [Codex App Server event documentation](https://learn.chatgpt.com/docs/app-server)
+The official Codex App Server streams visible text deltas and usage updates while a turn runs. A consenting integration could measure ordinary turns if its client observes the request and the first and last visible deltas, and can attribute the output count to the same turn. Mac Monitor's separate client uses this stream for on-demand and scheduled synthetic benchmarks. [Codex App Server event documentation](https://learn.chatgpt.com/docs/app-server)
 
 The local rollout importer reads usage records and terminal events. Its supported records lack the client-observed first and last visible delta timings. A passive integration remains deferred until an opt-in source provides those timings and an attributable visible output count for the same turn. The local ledger continues to provide usage totals for ordinary turns.

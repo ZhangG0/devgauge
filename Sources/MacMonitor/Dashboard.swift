@@ -681,7 +681,7 @@ struct DashboardSettings: View {
             GroupBox("AI Performance") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("Automatically test Codex speed", isOn: $model.automaticCodexTests)
-                    Text("When you open the panel or AI Performance, a test may send one synthetic prompt at most once every 24 hours and use subscription quota.")
+                    Text("While Mac Monitor is running and the Mac is awake, an hourly test may send one synthetic prompt and use subscription quota.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

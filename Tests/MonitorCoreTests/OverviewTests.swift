@@ -4,8 +4,8 @@ import XCTest
 final class OverviewTests: XCTestCase {
     func testAutomaticCodexTestWaitsForCooldownAndFreshQuota() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let dayAgo = now.addingTimeInterval(-86_400)
-        let recent = now.addingTimeInterval(-86_399)
+        let hourAgo = now.addingTimeInterval(-3_600)
+        let recent = now.addingTimeInterval(-3_599)
         func quota(used: Int = 50, fetched: Date, reset: Date) throws -> SubscriptionQuota {
             try CodexQuota.parse(["rateLimits": ["primary": [
                 "usedPercent": used, "resetsAt": Int(reset.timeIntervalSince1970)
@@ -13,7 +13,10 @@ final class OverviewTests: XCTestCase {
         }
         let future = now.addingTimeInterval(10_000)
         let fresh = try quota(fetched: now, reset: future)
-        XCTAssertTrue(CodexBenchmark.shouldRunAutomatically(now: now, latestSample: dayAgo, lastAttempt: dayAgo, quota: fresh))
+        XCTAssertTrue(CodexBenchmark.shouldRunAutomatically(now: now, latestSample: hourAgo, lastAttempt: hourAgo, quota: fresh))
+        XCTAssertEqual(CodexBenchmark.automaticDelay(now: now, latestSample: hourAgo, lastAttempt: recent), 1)
+        XCTAssertEqual(CodexBenchmark.automaticDelay(now: now, latestSample: recent, lastAttempt: hourAgo), 1)
+        XCTAssertEqual(CodexBenchmark.automaticDelay(now: now, latestSample: hourAgo, lastAttempt: hourAgo), 0)
         XCTAssertFalse(CodexBenchmark.shouldRunAutomatically(now: now, latestSample: recent, lastAttempt: nil, quota: fresh))
         XCTAssertFalse(CodexBenchmark.shouldRunAutomatically(now: now, latestSample: nil, lastAttempt: recent, quota: fresh))
         for blockedQuota in [
