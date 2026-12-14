@@ -128,6 +128,7 @@
 "Daily totals use UTC" = "按 UTC 日统计";
 "Local" = "本地时区";
 "Codex usage could not be read." = "无法读取 Codex 用量。";
+"Could not refresh Codex usage. Showing the last available totals." = "Codex 用量刷新失败。当前显示上次可用的统计。";
 "Waiting for the first local import…" = "正在等待首次本机导入…";
 "Daily average" = "日均消耗";
 "Change from the previous period" = "与上一周期相比";

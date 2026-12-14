@@ -4,6 +4,7 @@
 
 ### Dashboard and device monitoring
 
+- Mark previous Codex totals when the current usage refresh fails.
 - Keep the daily usage save panel attached to the Dashboard window.
 - Stop device sharing even when receipt settings cannot be read, and keep receipt publishing off until cleanup succeeds.
 - Start alert cooldown only after macOS accepts the notification request.

@@ -39,6 +39,11 @@ struct UsageAnalysisView: View {
             }
 
             if let analysis {
+                if error || model.usageError {
+                    Label("Could not refresh Codex usage. Showing the last available totals.",
+                          systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.secondary)
+                }
                 analytics(analysis)
             } else if error || model.usageError {
                 Label("Codex usage could not be read.", systemImage: "exclamationmark.circle")
