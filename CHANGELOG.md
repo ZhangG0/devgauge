@@ -4,6 +4,7 @@
 
 ### Dashboard and device monitoring
 
+- Keep the daily usage save panel attached to the Dashboard window.
 - Stop device sharing even when receipt settings cannot be read, and keep receipt publishing off until cleanup succeeds.
 - Start alert cooldown only after macOS accepts the notification request.
 - Reduce Overview layout work during live updates while keeping narrow-window layouts.

@@ -662,7 +662,7 @@ struct DashboardSettings: View {
         let dialog = NSSavePanel()
         dialog.allowedContentTypes = [.json]
         dialog.nameFieldStringValue = "mac-monitor-usage-utc.json"
-        dialog.begin { response in
+        let completed: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = dialog.url else { return }
             Task {
                 do {
@@ -673,6 +673,11 @@ struct DashboardSettings: View {
                     exportError = false
                 } catch { exportError = true }
             }
+        }
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            dialog.beginSheetModal(for: window, completionHandler: completed)
+        } else {
+            dialog.begin(completionHandler: completed)
         }
     }
 }
