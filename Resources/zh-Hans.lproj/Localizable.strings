@@ -84,7 +84,7 @@
 "Stop and Remove My Snapshot" = "停止并移除本机快照";
 "Stop and Keep My Snapshot" = "停止并保留本机快照";
 "The last sync operation failed. Check the folder and its permissions." = "最近一次同步操作失败，请检查目录和访问权限。";
-"Use the same private iCloud Drive folder on each Mac. Sharing is off." = "在每台 Mac 上选择同一个私有 iCloud Drive 目录。当前共享已关闭。";
+"Choose the same private shared folder on each Mac. Sharing is off." = "在各台 Mac 上选择同一个私人共享文件夹。共享已关闭。";
 "Waiting for device snapshots…" = "正在等待设备快照…";
 "Usage is shown per Mac. A copied Codex session may appear on more than one device." = "用量按设备展示。复制的 Codex 会话可能出现在多台设备上。";
 "Hide" = "隐藏";
@@ -245,3 +245,5 @@
 "Remaining quota" = "剩余额度";
 "Check in AI Performance" = "在 AI 性能页查询";
 "View quota details" = "查看额度详情";
+
+"Sharing is off. Some receipt files may remain. Reopen the same folder to retry removal." = "共享已关闭。共享文件夹中可能仍有收据文件。重新选择同一文件夹可重试移除。";

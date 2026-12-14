@@ -25,6 +25,13 @@ import MonitorCore
     private var suspended = false
     let id: UUID
 
+    private var receiptRemovalFolders: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "receiptRemovalFolders") ?? []) }
+        set { UserDefaults.standard.set(newValue.sorted(), forKey: "receiptRemovalFolders") }
+    }
+
+    var hasPendingReceiptRemoval: Bool { !receiptRemovalFolders.isEmpty }
+
     init() {
         let defaults = UserDefaults.standard
         id = defaults.string(forKey: "deviceID").flatMap(UUID.init(uuidString:)) ?? UUID()
@@ -90,6 +97,10 @@ import MonitorCore
     private func loadReceiptSharing() {
         receiptFingerprint = nil
         guard let folder else { receiptSharing = .off; return }
+        if receiptRemovalFolders.contains(folder.standardizedFileURL.path) {
+            receiptSharing = .removalPending
+            return
+        }
         do {
             let store = try LocalStore.directory()
             let consent = try SharedUsageSync.load(folder: folder, store: store)
@@ -129,6 +140,8 @@ import MonitorCore
         guard let folder, !receiptSettingsBusy else { return false }
         guard receiptSharing != .off else { return true }
         receiptSettingsBusy = true
+        let folderPath = folder.standardizedFileURL.path
+        receiptRemovalFolders.insert(folderPath)
         receiptSharing = .removalPending
         sharedUsage = nil
         defer { receiptSettingsBusy = false }
@@ -139,6 +152,7 @@ import MonitorCore
                 try await Task.detached(priority: .utility) {
                     try SharedUsageSync.disable(folder: folder, store: LocalStore.directory())
                 }.value
+                receiptRemovalFolders.remove(folderPath)
                 receiptSharing = .off
                 receiptFingerprint = nil
                 receiptSyncError = false
@@ -152,12 +166,9 @@ import MonitorCore
     }
 
     func stopSharing(model: Model, removeLocalSnapshot: Bool) async {
-        guard let folder, !receiptSettingsBusy else { return }
-        if !(await disableReceipts()) {
-            // Leave the disabled consent available for a cleanup retry if this folder is selected again.
-            let cleanupPending = try? SharedUsageSync.load(folder: folder, store: LocalStore.directory())?.removalPending
-            guard cleanupPending == true else { return }
-        }
+        guard folder != nil, !receiptSettingsBusy else { return }
+        stop()
+        await disableReceipts()
         configure(nil, model: model, removeLocalSnapshot: removeLocalSnapshot)
     }
 
@@ -366,8 +377,13 @@ struct DevicesView: View {
                     .foregroundStyle(.secondary)
             }
             if group.folder == nil {
-                Text("Use the same private iCloud Drive folder on each Mac. Sharing is off.")
-                    .foregroundStyle(.secondary)
+                if group.hasPendingReceiptRemoval {
+                    Text("Sharing is off. Some receipt files may remain. Reopen the same folder to retry removal.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Choose the same private shared folder on each Mac. Sharing is off.")
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 sharedUsageControls
                 Divider()

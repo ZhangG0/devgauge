@@ -4,6 +4,7 @@
 
 ### Dashboard and device monitoring
 
+- Stop device sharing even when receipt settings cannot be read, and keep receipt publishing off until cleanup succeeds.
 - Start alert cooldown only after macOS accepts the notification request.
 - Reduce Overview layout work during live updates while keeping narrow-window layouts.
 - Added a separate Dashboard for overview, devices, AI usage, AI performance, network and settings.
