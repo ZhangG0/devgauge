@@ -6,6 +6,7 @@ import UserNotifications
 @MainActor final class MonitorAlerts {
     private let model: Model
     private var observers: Set<AnyCancellable> = []
+    private var pending: Set<String> = []
 
     init(model: Model) { self.model = model }
 
@@ -40,11 +41,24 @@ import UserNotifications
     private func notify(_ id: String, _ title: String) {
         let defaults = UserDefaults.standard
         let key = "lastAlert-\(id)"
-        guard defaults.bool(forKey: "alertsEnabled"), Date().timeIntervalSince1970 - defaults.double(forKey: key) >= 3600 else { return }
-        defaults.set(Date().timeIntervalSince1970, forKey: key)
-        let content = UNMutableNotificationContent()
-        content.title = title
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        guard defaults.bool(forKey: "alertsEnabled"),
+              Date().timeIntervalSince1970 - defaults.double(forKey: key) >= 3600,
+              pending.insert(id).inserted else { return }
+        Task {
+            defer { pending.remove(id) }
+            let center = UNUserNotificationCenter.current()
+            let authorization = await center.notificationSettings().authorizationStatus
+            guard defaults.bool(forKey: "alertsEnabled"),
+                  authorization == .authorized || authorization == .provisional else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            do {
+                try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+                defaults.set(Date().timeIntervalSince1970, forKey: key)
+            } catch {
+                // A request denied by macOS must leave the next alert eligible.
+            }
+        }
     }
 }
 #endif

@@ -4,6 +4,7 @@
 
 ### Dashboard and device monitoring
 
+- Start alert cooldown only after macOS accepts the notification request.
 - Reduce Overview layout work during live updates while keeping narrow-window layouts.
 - Added a separate Dashboard for overview, devices, AI usage, AI performance, network and settings.
 - Dismiss the menu bar popover on outside clicks, switching apps and Escape.
